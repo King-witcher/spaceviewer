@@ -1,0 +1,52 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+glam = { version = "0.30", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+rayon = "1"
+crossbeam-channel = "0.5"
+ash = { version = "0.38", features = ["linked"] }
+sv-core = { path = "crates/sv-core" }
+
+[package]
+name = "spaceviewer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+sv-render = { path = "crates/sv-render" }
+sv-galaxy = { path = "crates/sv-galaxy" }
+sv-catalog = { path = "crates/sv-catalog" }
+sv-nav = { path = "crates/sv-nav" }
+glam.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+# SDL3 compilada da fonte (CMake) e linkada estaticamente; `ash` casa os tipos Vulkan com o ash 0.38.
+sdl3 = { version = "0.23", features = ["build-from-source-static", "ash"] }
+# Desenvolvimento: nosso código com otimização leve, dependências no máximo.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Release: tudo que o compilador consegue dar.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

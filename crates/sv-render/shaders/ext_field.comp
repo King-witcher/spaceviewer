@@ -1,0 +1,103 @@
+#version 460
+// Campo de extinção A_V(direção, profundidade) centrado na câmera (ver sky.glsl e src/sky.rs).
+// Um thread por direção (texel do mapa octaédrico, com a borda); integra a poeira ao longo do raio
+// com passos que acompanham as fatias (Δw ≤ ΔW_fatia/substeps) e afinam junto ao centro galáctico,
+// e grava A_V em cada fatia por interpolação linear dentro do passo. A poeira de cada passo é a do
+// laço da luz não resolvida (gm_unresolved_radiance): perfil vertical integrado analiticamente no
+// passo + nuvens + ruído no ponto médio; só dentro do cubo raiz.
+#include "galaxy_model.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef SV_FIELD_R32F
+layout(set = 0, binding = 0, r32f) uniform writeonly image3D u_dst;
+#else
+// R16F (shaderStorageImageExtendedFormats): ver FIELD_FORMAT_16 em src/sky.rs.
+layout(set = 0, binding = 0, r16f) uniform writeonly image3D u_dst;
+#endif
+
+layout(push_constant) uniform Push {
+    vec4 cam; // xyz = câmera do campo (mundo, pc), w = N
+    vec4 P0;  // asinh(z_f/H), 1/H, 1/s0, β
+    vec4 P1;  // z_f, 1/W_max, K, W_max
+    vec4 run; // x = primeira linha, y = nº de linhas, z = substeps por fatia, w = teto de passos
+} P;
+
+void main() {
+    int N = int(P.cam.w);
+    int i = int(gl_GlobalInvocationID.x);
+    int jl = int(gl_GlobalInvocationID.y);
+    int j = int(P.run.x) + jl;
+    if (i >= N + 2 || jl >= int(P.run.y) || j >= N + 2) {
+        return;
+    }
+    vec2 e = sky_oct_fold(((vec2(i, j) - 0.5) / float(N)) * 2.0 - 1.0);
+    vec3 rd = sky_oct_decode(e);
+    vec3 ro = P.cam.xyz;
+    int K = int(P.P1.z);
+    float dw_slice = P.P1.w / float(K - 1);
+    float dw_sub = dw_slice / P.run.z;
+
+    // Trecho dentro do cubo raiz.
+    vec3 inv = 1.0 / mix(rd, vec3(1e-20), lessThan(abs(rd), vec3(1e-20)));
+    vec3 t0 = (vec3(-GM_ROOT_HALF) - ro) * inv;
+    vec3 t1 = (vec3(GM_ROOT_HALF) - ro) * inv;
+    vec3 tn = min(t0, t1);
+    vec3 tf = max(t0, t1);
+    float s = max(max(tn.x, tn.y), max(tn.z, 0.0));
+    float s_out = min(min(tf.x, tf.y), tf.z);
+
+    imageStore(u_dst, ivec3(i, j, 0), vec4(0.0));
+    int k = 1;
+    float av = 0.0;
+    if (s_out > s) {
+        float za = ro.z + rd.z * s;
+        float w = sky_field_w(s, za, P.P0);
+        // Fatias antes da entrada no cubo (câmera fora dele): A_V = 0.
+        while (k < K && float(k) * dw_slice <= w) {
+            imageStore(u_dst, ivec3(i, j, k), vec4(0.0));
+            k++;
+        }
+        int max_it = int(P.run.w);
+        // Densidade suave (A_V/pc) no passo anterior: onde há poeira, o passo não passa de
+        // SKY_FIELD_DS_NOISE (resolve o ruído, comprimento de onda lateral mínimo ~114 pc).
+        float dens = 1.0;
+        for (int it = 0; it < max_it && k < K && s < s_out; it++) {
+            vec3 pa = ro + rd * s;
+            float ds = dw_sub / sky_field_dwds(s, za, rd.z, P.P0);
+            ds = min(ds, 0.5 * GM_RAY_EPS_C * (length(pa) + GM_RAY_RC0));
+            if (dens > SKY_FIELD_DENS_MIN) {
+                ds = min(ds, SKY_FIELD_DS_NOISE + SKY_FIELD_DS_REL * s);
+            }
+            float rest = s_out - s;
+            ds = (ds > 0.75 * rest || it == max_it - 1) ? rest : ds;
+            vec3 pm = ro + rd * (s + 0.5 * ds);
+            float zb = za + rd.z * ds;
+            vec2 dp = gm_dust_plane(pm.xy);
+            float clouds = gm_dust_clouds(pm);
+            // Densidade no fim do passo (decide o próximo passo); sem o ruído.
+            dens = dp.x * exp(-abs(zb) / dp.y) + clouds;
+            float dav = (dp.x * gm_zavg1(za, zb, exp(-abs(za) / dp.y), exp(-abs(zb) / dp.y), dp.y) + clouds) * ds;
+            if (dav > 1e-5) {
+                dav *= exp(GM_DUST_NOISE_S * gm_dust_noise(pm)) * (1.0 / GM_DUST_NOISE_NORM);
+            }
+            float s2 = s + ds;
+            float w2 = sky_field_w(s2, zb, P.P0);
+            float inv_dw = 1.0 / max(w2 - w, 1e-20);
+            while (k < K && float(k) * dw_slice <= w2) {
+                float f = clamp((float(k) * dw_slice - w) * inv_dw, 0.0, 1.0);
+                imageStore(u_dst, ivec3(i, j, k), vec4(av + dav * f));
+                k++;
+            }
+            av += dav;
+            s = s2;
+            w = w2;
+            za = zb;
+        }
+    }
+    // Depois da saída do cubo: A_V constante.
+    for (; k < K; k++) {
+        imageStore(u_dst, ivec3(i, j, k), vec4(av));
+    }
+}

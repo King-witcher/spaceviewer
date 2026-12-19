@@ -1,0 +1,119 @@
+#version 460
+// Seleção do PASSE BRILHANTE: um thread por estrela dos prefixos brilhantes do quadro (os prefixos
+// do app são conservadores — um chunk que contém a câmera entra inteiro). Avalia a estrela
+// exatamente como os vertex shaders (eval_static_star / eval_trail_star + needs_bright, `precise`)
+// e anexa as que precisam do passe brilhante a uma lista compacta; o draw indireto do passe
+// brilhante tem uma instância por estrela da lista (dezenas a milhares), em vez de uma por estrela
+// do prefixo (centenas de milhares). São dois draws: núcleos (6 vértices por estrela) e raios/braços
+// (6·n_raios vértices) só das estrelas que têm algum — a maioria (fracas) não tem, e o custo de
+// vértice dos raios descartados dominava com dezenas de milhares de estrelas.
+#include "psf.glsl"
+
+layout(local_size_x = 64) in;
+
+struct BrightDraw {
+    vec4 a; // modo 0: xyz = offset_mid;              modo 1: xyz = offset_now.  w = near_radius²
+    vec4 b; // modo 0: xyz = offset_now − offset_mid; modo 1: xyz = offset_open. w = modo (0/1)
+    uvec4 c; // x = primeira estrela, y = nº de estrelas do prefixo, z = início na numeração global, w = livre
+};
+layout(set = 0, binding = 4, std430) readonly buffer BrightDraws {
+    BrightDraw d[];
+} BD;
+
+struct Star {
+    vec3 pos;
+    uint packed;
+};
+layout(set = 0, binding = 6, std430) readonly buffer Stars {
+    Star s[];
+} ST;
+
+// Dois comandos indiretos (vertexCount, instanceCount, firstVertex, firstInstance): [0] núcleos
+// (6 vértices, todas as estrelas aceitas), [1] raios/braços (6·n_raios vértices, só as estrelas que
+// têm algum), + total de threads úteis e nº de draws; os instanceCount começam em 0 (escritos pela
+// CPU) e contam as estrelas aceitas.
+layout(set = 0, binding = 7, std430) buffer BrightCmd {
+    uint core_vertices, core_count, core_first_vertex, core_first_instance;
+    uint arm_vertices, arm_count, arm_first_vertex, arm_first_instance;
+    uint total;
+    uint n_draws;
+    uint capacity;
+    uint pad;
+} CMD;
+
+// [0, capacity): núcleos (estrela, draw | BRIGHT_ARMS se a estrela tem raios); do fim para trás
+// ([2·capacity − 1 − j]): a lista dos raios.
+layout(set = 0, binding = 8, std430) writeonly buffer BrightList {
+    uvec2 e[];
+} BL;
+
+void main() {
+    uint gi = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+    if (gi >= CMD.total) {
+        return;
+    }
+    // Busca binária do draw: maior k com c.z ≤ gi.
+    uint lo = 0u;
+    uint hi = CMD.n_draws;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (BD.d[mid].c.z <= gi) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    BrightDraw D = BD.d[lo];
+    uint star = D.c.x + (gi - D.c.z);
+    vec3 pos = ST.s[star].pos;
+    uint packed = ST.s[star].packed;
+    bool ok;
+    // Centro, comprimento do rastro e meio-lado do núcleo (para a cota da extensão na tela).
+    vec2 c = vec2(0.0);
+    float tl = 0.0;
+    float half_side = 0.0;
+    vec3 energy = vec3(0.0);
+    if (D.b.w == 0.0) {
+        StaticStar s;
+        ok = eval_static_star(pos, packed, D.a, D.b, s) && needs_bright(s.energy, s.half_side);
+        if (ok) {
+            c = s.center;
+            half_side = s.half_side;
+            energy = s.energy;
+        }
+    } else {
+        TrailStar s;
+        ok = eval_trail_star(pos, packed, D.a, D.b, s);
+        if (ok) {
+            TrailGeo g;
+            TrailV k;
+            trail_kernel(s.energy, s.px_open, s.px_now, g, k);
+            ok = needs_bright(s.energy, g.half_side);
+            c = 0.5 * (s.px_open + s.px_now);
+            tl = length(s.px_now - s.px_open);
+            half_side = g.half_side;
+            energy = s.energy;
+        }
+    }
+    // Fora da tela com folga para tudo o que a estrela desenha: não entra na lista. Não muda a
+    // classificação (pontos/quads continuam recusando a estrela) e nada dela cairia na tela.
+    bool arms = false;
+    if (ok) {
+        vec2 vp = 2.0 / U.inv_half.xy;
+        float r = fx_mode() == 1 ? psf_reach_bound(energy, half_side, tl, arms) : fx_reach_bound(energy, half_side, tl, arms);
+        arms = arms && CMD.arm_vertices > 0u;
+        ok = c.x > -r && c.y > -r && c.x < vp.x + r && c.y < vp.y + r;
+    }
+    if (ok) {
+        uint i = atomicAdd(CMD.core_count, 1u);
+        if (i < CMD.capacity) {
+            BL.e[i] = uvec2(star, lo | (arms ? BRIGHT_ARMS : 0u));
+        }
+        if (arms) {
+            uint j = atomicAdd(CMD.arm_count, 1u);
+            if (j < CMD.capacity) {
+                BL.e[2u * CMD.capacity - 1u - j] = uvec2(star, lo | BRIGHT_ARMS);
+            }
+        }
+    }
+}

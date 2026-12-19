@@ -1,0 +1,11 @@
+[package]
+name = "sv-catalog"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+glam.workspace = true
+anyhow.workspace = true
+log.workspace = true
+flate2 = "1"

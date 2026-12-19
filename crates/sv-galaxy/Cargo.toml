@@ -1,0 +1,13 @@
+[package]
+name = "sv-galaxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+glam.workspace = true
+rayon.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+png = "0.17"

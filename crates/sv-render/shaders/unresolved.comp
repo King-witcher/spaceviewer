@@ -1,0 +1,49 @@
+#version 460
+// Cubemap da luz não resolvida centrado na câmera (ver src/sky.rs): um thread por texel, uma
+// integração gm_unresolved_radiance (sv-galaxy/glsl/galaxy_model.glsl) por texel, na direção do
+// centro do texel. Jitter do ponto de amostragem dentro de cada passo: Cranley–Patterson por texel
+// (hash fixo + n·φ), então montagens sucessivas com a câmera parada formam uma sequência de baixa
+// discrepância e a média acumulada (prev → dst) converge para a integral sem viés.
+#include "galaxy_model.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_faint;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray u_dst;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2DArray u_prev;
+
+layout(push_constant) uniform Push {
+    vec4 cam;   // xyz = câmera (mundo, pc), w = m_lim
+    vec4 run;   // x = primeira linha (das 6F linhas: face·F + linha), y = nº de linhas, z = F, w = step_scale
+    uvec4 misc; // x = teto de passos, y = poeira (0/1), z = montagens já acumuladas em prev (0 = nenhuma), w = nº desta montagem
+} P;
+
+void main() {
+    uint F = uint(P.run.z);
+    uint i = gl_GlobalInvocationID.x;
+    uint rl = gl_GlobalInvocationID.y;
+    // Linha lógica r ∈ [0, 6F), em blocos de 8 (um grupo de trabalho): bloco b = r/8, face = b mod 6,
+    // linha j = (b/6)·8 + r mod 8 (F é múltiplo de 8). Cada fatia de montagem cobre as 6 faces por
+    // igual (as faces que veem o disco custam muito mais que as outras), então o custo por quadro
+    // fica uniforme e o orçamento de src/sky.rs acerta; dentro de um grupo, uma face só.
+    uint lr = uint(P.run.x) + rl;
+    if (i >= F || rl >= uint(P.run.y) || lr >= 6u * F) {
+        return;
+    }
+    uint b = lr >> 3u;
+    uint face = b % 6u;
+    uint j = (b / 6u) * 8u + (lr & 7u);
+    uint row = face * F + j;
+    vec2 st = (vec2(i, j) + 0.5) / float(F) * 2.0 - 1.0;
+    vec3 rd = sky_cube_dir(face, st);
+    float h = float(sky_hash(i + sky_hash(row)) >> 8) * (1.0 / 16777216.0);
+    float jitter = fract(h + float(P.misc.w) * 0.6180339887498949);
+    vec3 L = gm_unresolved_radiance(P.cam.xyz, rd, P.cam.w, P.misc.y != 0u, u_faint, P.run.w, int(P.misc.x), jitter);
+    ivec3 tc = ivec3(i, j, face);
+    if (P.misc.z > 0u) {
+        vec3 old = imageLoad(u_prev, tc).rgb;
+        L = old + (L - old) / float(P.misc.z + 1u);
+    }
+    imageStore(u_dst, tc, vec4(L, 1.0));
+}

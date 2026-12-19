@@ -1,0 +1,26 @@
+#version 460
+// Depuração/teste: A_V do campo de extinção amostrado EXATAMENTE como nos vertex shaders das
+// estrelas (sky_field_uvw + textureLod), para pontos relativos à câmera atual.
+#include "sky.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler3D u_field;
+layout(set = 0, binding = 1, std430) buffer Points {
+    vec4 p[]; // entrada: xyz = posição relativa à câmera atual; saída: x = A_V
+} B;
+
+layout(push_constant) uniform Push {
+    vec4 off; // xyz = câmera atual − câmera do campo, w = nº de pontos
+    vec4 P0;
+    vec4 P1;
+} P;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(P.off.w)) {
+        return;
+    }
+    vec3 rel = B.p[i].xyz + P.off.xyz;
+    B.p[i] = vec4(textureLod(u_field, sky_field_uvw(rel, P.P0, P.P1), 0.0).r, 0.0, 0.0, 0.0);
+}

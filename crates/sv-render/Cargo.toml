@@ -1,0 +1,26 @@
+[package]
+name = "sv-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+ash.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+log.workspace = true
+egui = "0.36"
+egui-ash-renderer = "0.13"
+png = "0.18"
+
+[dev-dependencies]
+env_logger.workspace = true
+# Só no exemplo (testes da luz não resolvida/extinção contra a referência de CPU, cenas reais);
+# a biblioteca não depende do sv-galaxy (o GLSL dele entra via build.rs).
+sv-galaxy = { path = "../sv-galaxy" }
+# Só no exemplo: catálogo HYG para as vitrines da PSF do instrumento (Sirius, Canopus, Sol).
+sv-catalog = { path = "../sv-catalog" }
+# SDL3 compilada da fonte (CMake) e linkada estaticamente; `ash` faz os tipos Vulkan da SDL
+# serem os do ash 0.38 (vk::Instance / vk::SurfaceKHR).
+sdl3 = { version = "0.23", features = ["build-from-source-static", "ash"] }

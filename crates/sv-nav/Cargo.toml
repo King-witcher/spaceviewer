@@ -1,0 +1,8 @@
+[package]
+name = "sv-nav"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+glam.workspace = true
