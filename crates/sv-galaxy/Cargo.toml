@@ -11,3 +11,4 @@ log.workspace = true
 
 [dev-dependencies]
 png = "0.17"
+sv-catalog = { path = "../sv-catalog" }

@@ -24,7 +24,7 @@ use sv_core::octree::{splitmix64, NodeKey, ROOT_HALF};
 use sv_core::Star;
 
 use crate::grid::{node_size, z_range, Grid, CELL, CELL_LEVEL};
-use crate::model::{DISK_HZ, N_DISK, N_POP, POP_BULGE, POP_HALO};
+use crate::model::{DISK_HZ, N_DISK, N_POP, POP_BULGE, POP_HALO, POP_THIN_YOUNG};
 use crate::popsyn::{PopTables, NQ, TEFF_SCATTER_DEX};
 use crate::rng::{binomial, poisson, Rng};
 use crate::{ChunkKey, Galaxy, N_BANDS};
@@ -34,6 +34,52 @@ pub const LEAF_MAX: u64 = 16;
 /// Nível espacial máximo de um chunk (lado do nó ≈ 1e-3 pc). Nesse nível todo nó é folha.
 pub const MAX_SPATIAL_LEVEL: u8 = 26;
 pub(crate) const NO_LEAF: u8 = u8::MAX;
+
+// ------------------------------------------------------------------ agrupamento hierárquico
+
+/// Estrelas jovens nascem agrupadas de forma hierárquica — complexos de ~0.5 kpc, associações
+/// OB de dezenas de pc, aglomerados de ~1 pc — e o agrupamento se desfaz com a idade
+/// (Efremov & Elmegreen 1998; Gieles et al. 2008; Gouliermis 2018). Modelo: a população do disco
+/// fino jovem tem a densidade suave multiplicada por uma cascata log-normal conservativa —
+/// em cada repartição de um nó de nível [`CLUSTER_TOP_LEVEL`] ou mais fundo, o peso de cada
+/// filho é multiplicado por exp(σ·g), g ~ N(0, 1) sorteado pela chave do filho (o mesmo campo
+/// para todas as bandas, então estrelas de todas as massas nascem nos mesmos lugares). A
+/// contagem do pai é conservada; o resultado é um fractal com dimensão de correlação
+/// ≈ 3 − σ²/ln 2 ≈ 2.3 para σ = 0.7, a observada em regiões de formação estelar.
+pub const CLUSTER_SIGMA: f64 = 0.7;
+/// Nível do pai mais raso modulado (nó de 1 kpc: filhos de 512 pc).
+pub const CLUSTER_TOP_LEVEL: u8 = 6;
+/// Filhos mais finos modulados: nível 16 (1 pc, aglomerados).
+pub const CLUSTER_MAX_LEVEL: u8 = 16;
+/// Dispersão: uma estrela de idade t se afastou ~v·t do lugar onde nasceu (v ≈ 1 km/s ≈
+/// 1 pc/Myr, a dispersão de velocidades interna de aglomerados e associações), apagando a
+/// estrutura menor que isso. A banda usa a idade mediana das suas estrelas jovens.
+pub const CLUSTER_DISPERSAL_PC_PER_MYR: f64 = 1.0;
+
+/// Fator da cascata do nó `k` (log-normal de mediana 1).
+#[inline]
+pub(crate) fn cascade_w(k: NodeKey) -> f64 {
+    let h = splitmix64(k.seed() ^ 0xC1A5_7E25_0F57_A125);
+    let u1 = ((h >> 40) as f64 + 0.5) * (1.0 / 16_777_216.0);
+    let u2 = (h & 0xFF_FFFF) as f64 * (1.0 / 16_777_216.0);
+    let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+    (CLUSTER_SIGMA * g).exp()
+}
+
+/// Por banda: nível mais fundo cujos nós ainda são modulados pela cascata (0 = nenhum). É o
+/// maior nível com lado ≥ 1 pc + v·idade, limitado a [`CLUSTER_MAX_LEVEL`].
+pub(crate) fn cluster_levels(pops: &[PopTables]) -> [u8; N_BANDS] {
+    let ages = &pops[POP_THIN_YOUNG].band_age;
+    std::array::from_fn(|b| {
+        let age_myr = ages[b] * 1e3;
+        if !(age_myr >= 0.0) {
+            return 0;
+        }
+        let r = 1.0 + CLUSTER_DISPERSAL_PC_PER_MYR * age_myr;
+        let l = (2.0 * ROOT_HALF / r).log2().floor().min(CLUSTER_MAX_LEVEL as f64);
+        if l > CLUSTER_TOP_LEVEL as f64 { l as u8 } else { 0 }
+    })
+}
 
 /// Nível da grade de repartições guardadas no cache por thread.
 const CACHE_MAX_LEVEL: u8 = 14;
@@ -160,7 +206,13 @@ impl Galaxy {
     /// Contagens dos 8 filhos de `parent` para as populações ainda vivas em `st`.
     fn child_counts(&self, band: usize, parent: NodeKey, st: &State) -> [[u64; N_POP]; 8] {
         let live = |p: usize| st.leaf[p] == NO_LEAF;
-        let w = self.grid.child_integrals(parent, (0..N_DISK).any(live), live(POP_BULGE), live(POP_HALO));
+        let mut w = self.grid.child_integrals(parent, (0..N_DISK).any(live), live(POP_BULGE), live(POP_HALO));
+        if live(POP_THIN_YOUNG) && st.n[POP_THIN_YOUNG] > 0 && parent.level >= CLUSTER_TOP_LEVEL && parent.level < self.cluster_cut[band] {
+            let ch = parent.children();
+            for i in 0..8 {
+                w[i][POP_THIN_YOUNG] *= cascade_w(ch[i]);
+            }
+        }
         let mut out = [[0u64; N_POP]; 8];
         for p in 0..N_POP {
             if st.leaf[p] != NO_LEAF {
@@ -186,6 +238,34 @@ impl Galaxy {
             out[7][p] = rem;
         }
         out
+    }
+
+    /// Razão entre a intensidade das jovens da banda no nó com a cascata do agrupamento e sem ela
+    /// (1 fora dos níveis modulados). O(nível).
+    pub(crate) fn cascade_factor(&self, band: usize, key: NodeKey) -> f64 {
+        let cut = self.cluster_cut[band].min(key.level);
+        let mut f = 1.0;
+        for l in CLUSTER_TOP_LEVEL..cut {
+            let parent = ancestor(key, l);
+            let child = ancestor(key, l + 1);
+            let ci = self.grid.child_integrals(parent, true, false, false);
+            let ch = parent.children();
+            let (mut sw, mut s0, mut wc, mut w0) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..8 {
+                let w = ci[i][POP_THIN_YOUNG].max(0.0);
+                let c = cascade_w(ch[i]);
+                sw += w * c;
+                s0 += w;
+                if ch[i] == child {
+                    (wc, w0) = (w * c, w);
+                }
+            }
+            if !(w0 > 0.0 && sw > 0.0) {
+                return if w0 > 0.0 { 1.0 } else { 0.0 };
+            }
+            f *= (wc / sw) / (w0 / s0);
+        }
+        f
     }
 
     /// Estados dos 8 filhos de `parent` (na ordem de `NodeKey::children`).
@@ -241,7 +321,7 @@ impl Galaxy {
     }
 
     /// Gera as `n` estrelas da folha (banda, população, nó) e acrescenta a `out` as que caem em
-    /// `clip` (todas se `None`) e passam no filtro de completeza (se `use_filter`).
+    /// `clip` (todas se `None`) e sobrevivem ao filtro de completeza do catálogo (se `use_filter`).
     pub(crate) fn gen_leaf(&self, band: usize, p: usize, leaf: NodeKey, n: u64, clip: Option<&TBox>, use_filter: bool, out: &mut Vec<Star>) {
         let tab = &self.pops[p].bands[band];
         if tab.is_empty() || n == 0 {
@@ -254,13 +334,20 @@ impl Galaxy {
         // maior t ainda dentro da caixa semiaberta
         let hi = DVec3::new((lo.x + size).next_down(), (lo.y + size).next_down(), (lo.z + size).next_down());
         let root = DVec3::splat(ROOT_HALF);
-        let filt_c = if use_filter && self.filter_c.is_finite() {
-            let d2 = TBox { lo, hi: lo + DVec3::splat(size) }.dist2(SUN_POS + root);
-            if tab.q[0] as f64 > self.filter_c * d2 { self.filter_c } else { f64::INFINITY }
-        } else {
-            f64::INFINITY
-        };
-        let sampler = PosSampler::new(grid, leaf, p, lo, size);
+        // filtro de completeza: só nas folhas que podem ter alguma estrela afinável
+        let filter = self.filter.as_ref().filter(|f| {
+            use_filter && f.may_drop(tab.q[0] as f64, TBox { lo, hi: lo + DVec3::splat(size) }.dist2(SUN_POS + root).sqrt())
+        });
+        // jovens agrupadas: as n estrelas descem a cascata de uma vez (multinomial por nível) até
+        // os nós do nível `cut`; cada nó alcançado ganha seu amostrador da densidade suave
+        let cut = if p == POP_THIN_YOUNG { self.cluster_cut[band] } else { 0 };
+        let mut cells = Vec::new();
+        if leaf.level < cut {
+            self.cascade_cells(leaf, p, n, cut, &mut Rng::stream(leaf.seed(), sid(band, p, 4)), &mut cells);
+        }
+        let (mut next, mut left) = (0usize, if cells.is_empty() { u64::MAX } else { 0 });
+        let mut cur = (leaf, lo, size);
+        let mut sampler = PosSampler::new(grid, leaf, p, lo, size);
         let q = &tab.q[..NQ + 1];
         let attr = &tab.attr[..];
         let na = attr.len() as i64;
@@ -285,17 +372,58 @@ impl Galaxy {
             let at = attr[j.clamp(0, na - 1) as usize];
             let z = ((x & 0xFFFF) + ((x >> 16) & 0xFFFF) + ((x >> 32) & 0xFFFF)) as f64 * (2.0 / 65536.0) - 3.0;
             let dt = TEFF_SCATTER_LN[at.kind as usize] * z;
-            let t = sampler.sample(grid, leaf, p, lo, size, &mut rng).clamp(lo, hi);
+            while left == 0 {
+                let (k, c) = cells[next];
+                next += 1;
+                left = c;
+                let s = node_size(k.level);
+                cur = (k, DVec3::new(k.x as f64, k.y as f64, k.z as f64) * s, s);
+                sampler = PosSampler::new(grid, k, p, cur.1, s);
+            }
+            left -= 1;
+            let t = sampler.sample(grid, cur.0, p, cur.1, cur.2, &mut rng).clamp(lo, hi);
             if let Some(b) = clip {
                 if !b.contains(t) {
                     continue;
                 }
             }
             let pos = t - root;
-            if lum as f64 > filt_c * pos.distance_squared(SUN_POS) {
-                continue;
+            if let Some(f) = filter {
+                if !f.keep(lum as f64, pos) {
+                    continue;
+                }
             }
             out.push(Star { pos, lum_v: lum, teff: (at.teff as f64 * (1.0 + dt)) as f32, radius_rsun: (at.radius as f64 * (1.0 - 2.0 * dt)) as f32, kind: at.kind, catalog_index: Star::PROCEDURAL });
+        }
+    }
+
+    /// Distribui as `n` jovens do nó `k` pelos seus descendentes do nível `cut` (cadeia de binomiais
+    /// com pesos = integrais × fator da cascata, como em `child_counts`), acrescentando a `out` os
+    /// nós alcançados com suas contagens (soma = n).
+    fn cascade_cells(&self, k: NodeKey, p: usize, n: u64, cut: u8, rng: &mut Rng, out: &mut Vec<(NodeKey, u64)>) {
+        if n == 0 {
+            return;
+        }
+        if k.level >= cut {
+            out.push((k, n));
+            return;
+        }
+        let ci = self.grid.child_integrals(k, true, false, false);
+        let ch = k.children();
+        let w: [f64; 8] = std::array::from_fn(|i| ci[i][p].max(0.0) * if k.level >= CLUSTER_TOP_LEVEL { cascade_w(ch[i]) } else { 1.0 });
+        let mut suffix = [0.0f64; 9];
+        for i in (0..8).rev() {
+            suffix[i] = suffix[i + 1] + w[i];
+        }
+        let uniform = !(suffix[0] > 0.0);
+        let mut rem = n;
+        for i in 0..8 {
+            if rem == 0 {
+                break;
+            }
+            let c = if i == 7 { rem } else { binomial(rem, if uniform { 1.0 / (8 - i) as f64 } else { w[i] / suffix[i] }, rng) };
+            rem -= c;
+            self.cascade_cells(ch[i], p, c, cut, rng, out);
         }
     }
 

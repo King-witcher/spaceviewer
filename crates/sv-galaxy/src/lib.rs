@@ -17,19 +17,20 @@ pub mod model;
 pub mod popsyn;
 pub mod rng;
 mod select;
+pub mod sun;
 pub mod unresolved;
 
 use std::collections::HashMap;
 
 use glam::DVec3;
 use sv_core::octree::{band_level, NodeKey};
-use sv_core::photometry::M_SUN_V;
 use sv_core::Star;
 
-pub use generate::{LEAF_MAX, MAX_SPATIAL_LEVEL};
+pub use generate::{CLUSTER_DISPERSAL_PC_PER_MYR, CLUSTER_MAX_LEVEL, CLUSTER_SIGMA, CLUSTER_TOP_LEVEL, LEAF_MAX, MAX_SPATIAL_LEVEL};
 pub use model::{density, dust_av_per_pc, extinction_av, N_POP, POP_NAMES};
 pub use popsyn::{Attr, BandTable, PopTables, FAINT_LUM_MV_MIN, FAINT_LUM_MV_STEP, FAINT_LUM_N, FAINT_TEFF_N};
 pub use select::{band_spatial_levels, Selection};
+pub use sun::{sun_av, DistanceQuery};
 pub use unresolved::{ccm89, optical_depth_av, ray_root_span, EXT_K_RGB, EXT_LAMBDA_NM, RAY_EPS_C, RAY_EPS_S, RAY_EPS_Z, RAY_H0, RAY_RC0, RAY_S0, RAY_Z1};
 
 /// Espelho GLSL (f32) das funções de densidade estelar e de poeira de [`model`].
@@ -107,23 +108,43 @@ pub struct Galaxy {
     /// Estrelas de catálogo por banda, ordenadas pelo código de Morton (nível 21) da posição.
     catalog: Vec<Vec<CatEntry>>,
     catalog_len: usize,
-    m_complete: f64,
-    /// Procedural descartada se lum_v > filter_c · d²(Sol).
-    pub(crate) filter_c: f64,
+    /// Afinamento das procedurais pela completeza do catálogo vista do Sol (`None` = sem catálogo).
+    pub(crate) filter: Option<sun::SunFilter>,
+    pub(crate) cond_lf: std::sync::OnceLock<sun::CondLf>,
+    /// Por banda: nível mais fundo modulado pela cascata do agrupamento das jovens.
+    pub(crate) cluster_cut: [u8; N_BANDS],
 }
 
 impl Galaxy {
-    /// Constrói a galáxia. `catalog`: estrelas reais (em coordenadas de mundo), indexadas pela
-    /// banda da sua magnitude absoluta e pela posição. Estrelas procedurais que, vistas do Sol,
-    /// seriam mais brilhantes que `m_complete` são descartadas (o catálogo é completo até ali).
+    /// Constrói a galáxia com o catálogo `catalog` (ver [`Galaxy::set_catalog`]).
     /// `Galaxy::new(vec![], f64::NEG_INFINITY)` = só procedural, sem filtro.
     pub fn new(catalog: Vec<Star>, m_complete: f64) -> Galaxy {
         let t0 = std::time::Instant::now();
-        let (pops, grid) = rayon::join(popsyn::build_all, || grid::Grid::new(*model::model()));
+        // o modelo global (que se inicializa com rayon) é criado aqui, fora dos jobs: inicializar um
+        // OnceLock dentro de um job pode travar se outro job do mesmo pool esperar por ele
+        let m = *model::model();
+        let (pops, grid) = rayon::join(popsyn::build_all, || grid::Grid::new(m));
         let roots = generate::root_states(&grid, &pops);
+        let cluster_cut = generate::cluster_levels(&pops);
+        let mut g = Galaxy { grid, pops, roots, catalog: vec![Vec::new(); N_BANDS], catalog_len: 0, filter: None, cond_lf: Default::default(), cluster_cut };
+        log::info!("sv-galaxy: galáxia construída em {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        if !catalog.is_empty() || m_complete.is_finite() {
+            g.set_catalog(catalog, m_complete);
+        }
+        g
+    }
+
+    /// Troca o catálogo. `catalog`: estrelas reais em coordenadas de mundo, com luminosidade
+    /// INTRÍNSECA (sem a extinção; ver [`sun_av`]), indexadas pela banda da sua magnitude absoluta
+    /// e pela posição. As procedurais passam a ser afinadas pela completeza do catálogo vista do
+    /// Sol ([`sun::SunFilter`]): nenhuma com magnitude observada (com poeira) mais brilhante que
+    /// `m_complete`, e as mais fracas mantidas com probabilidade 1 − p(m_obs, d). Com
+    /// `m_complete` = −∞ não há filtro.
+    pub fn set_catalog(&mut self, catalog: Vec<Star>, m_complete: f64) {
         let mut bands: Vec<Vec<CatEntry>> = vec![Vec::new(); N_BANDS];
         let mut dropped = 0usize;
-        let catalog_len = catalog.len();
+        self.filter = m_complete.is_finite().then(|| sun::SunFilter::new(&self.pops, &self.grid.model, &catalog, m_complete));
+        self.catalog_len = catalog.len();
         for s in catalog {
             match NodeKey::containing(s.pos, CAT_LEVEL) {
                 Some(k) => bands[(band_level(s.abs_mag()) as usize).min(N_BANDS - 1)].push(CatEntry { morton: morton(k.x, k.y, k.z), star: s }),
@@ -136,9 +157,7 @@ impl Galaxy {
         if dropped > 0 {
             log::warn!("sv-galaxy: {dropped} estrelas de catálogo fora do cubo raiz foram ignoradas");
         }
-        let filter_c = 10f64.powf(-0.4 * (m_complete - M_SUN_V)) / 100.0;
-        log::info!("sv-galaxy: galáxia construída em {:.0} ms ({} estrelas de catálogo)", t0.elapsed().as_secs_f64() * 1e3, catalog_len);
-        Galaxy { grid, pops, roots, catalog: bands, catalog_len, m_complete, filter_c }
+        self.catalog = bands;
     }
 
     /// Estrelas do chunk: procedurais + catálogo da banda dentro da caixa do nó, ordenadas por
@@ -155,14 +174,17 @@ impl Galaxy {
         generate::count(self, key)
     }
 
-    /// Número esperado (λ) de estrelas procedurais do chunk. O(1), sem sorteio.
+    /// Número esperado (λ) de estrelas procedurais do chunk, dado o campo do agrupamento das
+    /// jovens (determinístico). O(nível), sem sorteio.
     pub fn expected_chunk_count(&self, key: ChunkKey) -> f64 {
         let band = key.band as usize;
         if band >= N_BANDS || key.node.level > MAX_SPATIAL_LEVEL {
             return 0.0;
         }
         let i = self.grid.node_integrals(key.node);
-        (0..N_POP).map(|p| i[p] * self.pops[p].frac[band]).sum()
+        let young = model::POP_THIN_YOUNG;
+        let f = if key.node.level > generate::CLUSTER_TOP_LEVEL { self.cascade_factor(band, key.node) } else { 1.0 };
+        (0..N_POP).map(|p| i[p] * self.pops[p].frac[band] * if p == young { f } else { 1.0 }).sum()
     }
 
     /// Entradas de catálogo da banda no nó de nível ≤ 21 que contém `node` (o próprio nó se o
@@ -200,8 +222,20 @@ impl Galaxy {
         self.catalog_len
     }
 
+    /// Magnitude observada (do Sol, com poeira) até a qual o catálogo responde sozinho; −∞ sem catálogo.
     pub fn m_complete(&self) -> f64 {
-        self.m_complete
+        self.filter.as_ref().map_or(f64::NEG_INFINITY, |f| f.m_complete())
+    }
+
+    /// Filtro de completeza do catálogo (diagnóstico).
+    pub fn sun_filter(&self) -> Option<&sun::SunFilter> {
+        self.filter.as_ref()
+    }
+
+    /// Por banda: nível espacial mais fundo em que as estrelas jovens ainda seguem a cascata do
+    /// agrupamento (0 = banda sem agrupamento).
+    pub fn cluster_levels(&self) -> [u8; N_BANDS] {
+        self.cluster_cut
     }
 
     /// Densidade estelar (estrelas/pc³) de cada população em `pos` (forma fechada).

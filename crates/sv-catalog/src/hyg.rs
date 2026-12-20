@@ -6,12 +6,12 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use glam::DVec3;
 use sv_core::frame::{equatorial_to_world, SUN_POS};
-use sv_core::photometry::{abs_mag_from_lum_v, lum_v_from_abs_mag};
+use sv_core::photometry::lum_v_from_abs_mag;
 use sv_core::stellar::{bolometric_correction_v, radius_from_lum_teff, teff_from_bv, M_BOL_SUN, TEFF_SUN};
 use sv_core::{Star, StarKind};
 
 use crate::spect::{kind_from_hr, main_sequence_teff, parse_spect, WD_MAX_RADIUS};
-use crate::{intern_constellation, Catalog, StarNames};
+use crate::{intern_constellation, Catalog, StarNames, Unplaced};
 
 /// Entradas com `dist` ≥ este valor não têm paralaxe válida (o HYG grava 100000).
 pub const INVALID_DIST_PC: f64 = 100_000.0;
@@ -51,6 +51,8 @@ pub struct HygRow<'a> {
     /// Ascensão reta e declinação (rad), usadas se `xyz` faltar ou for incoerente com `dist`.
     pub radec: Option<[f64; 2]>,
     pub con: &'a str,
+    /// Extinção A_V (mag) a remover na conversão (0 = magnitudes como observadas).
+    pub av: f64,
 }
 
 impl Default for HygRow<'_> {
@@ -71,6 +73,7 @@ impl Default for HygRow<'_> {
             xyz: None,
             radec: None,
             con: "",
+            av: 0.0,
         }
     }
 }
@@ -132,9 +135,13 @@ pub(crate) fn sun_entry(row: Option<&HygRow>) -> (Star, StarNames) {
     (star, names)
 }
 
+/// Razão extinção/avermelhamento R_V = A_V / E(B−V) do meio interestelar difuso (Cardelli et al. 1989).
+pub const R_V: f64 = 3.1;
+
 /// Converte uma linha em estrela + nomes. `None` se a entrada não tem distância ou brilho
 /// utilizáveis. O Sol (`id == 0`) recebe os valores exatos. `catalog_index` sai 0: quem chama
-/// preenche com a posição final no catálogo.
+/// preenche com a posição final no catálogo. Com `row.av` > 0 a estrela é desavermelhada:
+/// M_V −= A_V e B−V −= A_V/[`R_V`] antes de derivar luminosidade, Teff e raio.
 pub fn convert_row(row: &HygRow) -> Option<(Star, StarNames)> {
     if row.id == 0 {
         return Some(sun_entry(Some(row)));
@@ -164,19 +171,43 @@ pub fn convert_row(row: &HygRow) -> Option<(Star, StarNames)> {
     };
     let pos = equatorial_to_world(eq);
 
-    // Brilho: magnitude absoluta do catálogo, ou da aparente + distância.
-    let absmag = match (row.absmag, row.mag) {
+    // Brilho: magnitude absoluta (observada) do catálogo, ou da aparente + distância.
+    let absmag_obs = match (row.absmag, row.mag) {
         (Some(m), _) if m.is_finite() => m,
         (_, Some(m)) if m.is_finite() => m - 5.0 * (dist / 10.0).log10(),
         _ => return None,
     };
+    let av = if row.av.is_finite() { row.av } else { 0.0 };
+    let ci = row.ci.filter(|c| c.is_finite());
+    let (lum_v, teff, radius, kind) = physical(absmag_obs - av, row.spect, ci.map(|c| c - av / R_V))?;
+    let star = Star { pos, lum_v, teff, radius_rsun: radius, kind, catalog_index: 0 };
+    let names = StarNames {
+        hyg_id: row.id,
+        proper: unquote(row.proper),
+        bf: unquote(row.bf),
+        hip: row.hip,
+        hd: row.hd,
+        hr: row.hr,
+        gliese: unquote(row.gl),
+        con: intern_constellation(row.con),
+        spect: unquote(row.spect),
+        mag: row.mag.unwrap_or_else(|| absmag_obs + 5.0 * (dist / 10.0).log10()) as f32,
+        ci: ci.map(|c| c as f32),
+        dist_pc: dist,
+        dist_estimated: false,
+    };
+    Some((star, names))
+}
+
+/// Luminosidade V (L☉), Teff (K), raio (R☉) e tipo a partir da magnitude absoluta V e do B−V
+/// INTRÍNSECOS e do tipo espectral. `None` se o brilho não for utilizável.
+pub(crate) fn physical(absmag: f64, spect: &str, ci: Option<f64>) -> Option<(f32, f32, f32, StarKind)> {
     let lum_v = lum_v_from_abs_mag(absmag) as f32;
     if !(lum_v.is_finite() && lum_v > 0.0) {
         return None;
     }
 
-    let sp = parse_spect(row.spect);
-    let ci = row.ci.filter(|c| c.is_finite());
+    let sp = parse_spect(spect);
     let teff = if sp.white_dwarf {
         // o índice de temperatura do tipo espectral é a própria definição de Teff
         sp.teff.or(ci.map(teff_from_bv)).unwrap_or(10_000.0)
@@ -208,8 +239,22 @@ pub fn convert_row(row: &HygRow) -> Option<(Star, StarNames)> {
         // dados ruins (paralaxe ou cor): fica nos limites do que existe
         _ => sb.clamp(MIN_STAR_RADIUS, MAX_STAR_RADIUS),
     };
+    Some((lum_v, teff as f32, radius as f32, kind))
+}
 
-    let star = Star { pos, lum_v, teff: teff as f32, radius_rsun: radius as f32, kind, catalog_index: 0 };
+/// Estrela do HYG sem paralaxe útil (`dist` ≥ 100000: paralaxe ausente ou < ~1 mas): só a
+/// direção e a fotometria são conhecidas. `None` sem magnitude V ou sem direção.
+pub fn unplaced_row(row: &HygRow) -> Option<Unplaced> {
+    let v = row.mag.filter(|m| m.is_finite())?;
+    let from_xyz = row.xyz.map(DVec3::from_array).filter(|p| p.is_finite() && p.length() > 0.0);
+    let dir_eq = match (from_xyz, row.radec) {
+        (Some(p), _) => p.normalize(),
+        (None, Some([ra, dec])) => DVec3::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()),
+        _ => return None,
+    };
+    if !dir_eq.is_finite() {
+        return None;
+    }
     let names = StarNames {
         hyg_id: row.id,
         proper: unquote(row.proper),
@@ -220,10 +265,12 @@ pub fn convert_row(row: &HygRow) -> Option<(Star, StarNames)> {
         gliese: unquote(row.gl),
         con: intern_constellation(row.con),
         spect: unquote(row.spect),
-        mag: row.mag.unwrap_or_else(|| abs_mag_from_lum_v(lum_v as f64) + 5.0 * (dist / 10.0).log10()) as f32,
-        dist_pc: dist,
+        mag: v as f32,
+        ci: row.ci.filter(|c| c.is_finite()).map(|c| c as f32),
+        dist_pc: 0.0,
+        dist_estimated: true,
     };
-    Some((star, names))
+    Some(Unplaced { dir_eq, names })
 }
 
 /// Texto de um campo: desfaz aspas duplicadas do CSV e limita a 255 bytes (limite do cache).
@@ -377,6 +424,7 @@ impl Columns {
                 _ => None,
             },
             con: f[self.con].trim(),
+            av: 0.0,
         })
     }
 }
@@ -417,6 +465,7 @@ pub fn parse_csv(text: &str) -> Result<Catalog> {
     stars.push(sun);
     names.push(sun_names);
 
+    let mut unplaced: Vec<Unplaced> = Vec::new();
     let mut fields: Vec<&str> = Vec::with_capacity(48);
     let (mut rows, mut malformed, mut no_distance, mut unusable) = (0usize, 0usize, 0usize, 0usize);
     for line in lines {
@@ -441,7 +490,10 @@ pub fn parse_csv(text: &str) -> Result<Catalog> {
                 stars.push(star);
                 names.push(n);
             }
-            None if !(row.dist > 0.0 && row.dist < INVALID_DIST_PC) => no_distance += 1,
+            None if !(row.dist > 0.0 && row.dist < INVALID_DIST_PC) => match unplaced_row(&row) {
+                Some(u) => unplaced.push(u),
+                None => no_distance += 1,
+            },
             None => unusable += 1,
         }
     }
@@ -452,10 +504,11 @@ pub fn parse_csv(text: &str) -> Result<Catalog> {
         bail!("{malformed} de {rows} linhas malformadas: não parece um CSV do HYG");
     }
     log::info!(
-        "HYG: {rows} linhas -> {} estrelas ({no_distance} sem distância válida, {unusable} sem brilho/posição, {malformed} malformadas)",
-        stars.len()
+        "HYG: {rows} linhas -> {} estrelas + {} sem paralaxe útil ({no_distance} sem distância nem V, {unusable} sem brilho/posição, {malformed} malformadas)",
+        stars.len(),
+        unplaced.len()
     );
-    Ok(Catalog { stars, names })
+    Ok(Catalog { stars, names, unplaced, ..Catalog::default() })
 }
 
 #[cfg(test)]

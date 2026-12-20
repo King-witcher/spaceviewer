@@ -624,6 +624,8 @@ pub struct PopTables {
     pub mean_mass: f64,
     /// Fração das estrelas formadas que ainda existem como estrela ou anã branca.
     pub alive_frac: f64,
+    /// Idade mediana (Gyr, ponderada pelo número) das estrelas de cada banda; NaN se vazia.
+    pub band_age: [f64; NL],
 }
 
 impl PopTables {
@@ -643,6 +645,8 @@ struct Sample {
     teff: f32,
     radius: f32,
     kind: StarKind,
+    /// Idade (Gyr).
+    age: f32,
 }
 
 /// Histograma fino da função de luminosidade: M_V de `LF_MIN` a `LF_MIN + LF_N·LF_STEP`.
@@ -692,7 +696,7 @@ fn synthesize(pop: usize) -> Synth {
     let mut out = Synth { samples: Vec::with_capacity(N_MASS * 64), hist: std::array::from_fn(|_| vec![0.0; LF_N]), mass_sum: 0.0 };
     let (lm0, lm1) = (IMF_BREAKS[0].ln(), IMF_BREAKS[3].ln());
 
-    let push = |st: State, w: f64, rng: &mut Rng, out: &mut Synth| {
+    let push = |st: State, w: f64, age: f64, rng: &mut Rng, out: &mut Synth| {
         if !(w > 0.0) {
             return;
         }
@@ -710,7 +714,7 @@ fn synthesize(pop: usize) -> Synth {
         let teff = 10f64.powf(st.logt);
         let lbol = 10f64.powf(st.logl - 0.4 * dmv);
         let radius = lbol.sqrt() * (TEFF_SUN / teff).powi(2);
-        out.samples.push(Sample { w, mv: st.mv + dmv, teff: teff as f32, radius: radius as f32, kind: st.kind });
+        out.samples.push(Sample { w, mv: st.mv + dmv, teff: teff as f32, radius: radius as f32, kind: st.kind, age: age as f32 });
     };
 
     for i in 0..N_MASS {
@@ -738,7 +742,7 @@ fn synthesize(pop: usize) -> Synth {
                 let w = w_m * (sfh.cdf(t0 + map.t(sb) * dur) - sfh.cdf(t0 + map.t(sa) * dur));
                 let s = sa + (sb - sa) * rng.f64();
                 let r = rng.f64();
-                push(f(s, r), w, rng, out);
+                push(f(s, r), w, t0 + map.t(s) * dur, rng, out);
             }
         };
 
@@ -810,6 +814,17 @@ fn build_tables(pop: usize) -> PopTables {
     }
 
     let mut frac = [0.0; NL];
+    let band_age: [f64; NL] = std::array::from_fn(|l| {
+        let mut v: Vec<(f32, f64)> = by_band[l].iter().map(|e| (samples[e.1 as usize].age, samples[e.1 as usize].w)).collect();
+        v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let half = 0.5 * v.iter().map(|e| e.1).sum::<f64>();
+        let mut acc = 0.0;
+        v.iter().find(|e| {
+            acc += e.1;
+            acc >= half
+        })
+        .map_or(f64::NAN, |e| e.0 as f64)
+    });
     let mut bands: Vec<BandTable> = Vec::with_capacity(NL);
     for l in 0..NL {
         // bins da banda: [b0, b1)
@@ -876,7 +891,7 @@ fn build_tables(pop: usize) -> PopTables {
     }
     let (faint_lum, faint_teff, mean_lum_v) = faint_tables(&frac, &bands);
     // fração viva = soma dos pesos (a IMF e a SFH estão normalizadas a 1)
-    PopTables { frac, cumfrac, bands, faint_lum, faint_teff, mean_lum_v, mean_mass: mass_sum / total, alive_frac: total }
+    PopTables { frac, cumfrac, bands, faint_lum, faint_teff, mean_lum_v, mean_mass: mass_sum / total, alive_frac: total, band_age }
 }
 
 /// Posição (fracionária, 0..=255) de uma temperatura na escala dos nós da LUT de cor.

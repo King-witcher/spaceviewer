@@ -12,7 +12,7 @@ use sv_core::photometry::{apparent_mag, distance_for_apparent_mag, lum_v_from_ab
 use sv_core::{Star, StarKind};
 use sv_galaxy::model::{self, N_POP};
 use sv_galaxy::rng::Rng;
-use sv_galaxy::{band_spatial_levels, ChunkKey, Galaxy, GALAXY_MODEL_GLSL, MAX_SPATIAL_LEVEL, N_BANDS};
+use sv_galaxy::{band_spatial_levels, sun_av, ChunkKey, Galaxy, GALAXY_MODEL_GLSL, MAX_SPATIAL_LEVEL, N_BANDS};
 
 fn galaxy() -> &'static Galaxy {
     static G: OnceLock<Galaxy> = OnceLock::new();
@@ -502,14 +502,17 @@ fn catalog_is_indexed_merged_and_filters_procedurals() {
         assert!(parent == kids, "banda {band}");
     }
 
-    // Filtro: nenhuma procedural mais brilhante que m_complete vista do Sol; as demais são
-    // exatamente as mesmas da galáxia sem catálogo.
+    // Filtro: nenhuma procedural com magnitude OBSERVADA (com a poeira) mais brilhante que
+    // m_complete vista do Sol; as demais são exatamente as mesmas da galáxia sem catálogo (as
+    // estrelas deste catálogo sintético são todas mais brilhantes que m_complete ou invisíveis do
+    // Sol, então a completeza além de m_complete é nula e não há afinamento).
+    assert!(g.sun_filter().unwrap().completeness(m_complete + 1.0, 30.0) == 0.0);
     let sel = g.select_chunks(SUN_POS, 8.0, f64::INFINITY, 3.0);
     let (mut kept, mut bright) = (0usize, 0usize);
     for key in &sel.chunks {
         let with: Vec<Star> = g.generate_chunk(*key).into_iter().filter(|s| s.catalog_index == Star::PROCEDURAL).collect();
         let all = plain.generate_chunk(*key);
-        let mag = |s: &Star| apparent_mag(s.abs_mag(), s.pos.distance(SUN_POS));
+        let mag = |s: &Star| apparent_mag(s.abs_mag(), s.pos.distance(SUN_POS)) + sun_av(s.pos);
         bright += all.iter().filter(|s| mag(s) < m_complete).count();
         for s in &with {
             assert!(mag(s) >= m_complete - 1e-4, "procedural com V = {} < m_complete", mag(s));
@@ -1381,4 +1384,44 @@ fn unresolved_radiance_limits_and_fast_loop() {
     // optical_depth_av é a mesma integral de extinction_av
     let av = sv_galaxy::optical_depth_av(SUN_POS, DVec3::X, 3000.0);
     assert!((av - model::extinction_av(SUN_POS, SUN_POS + DVec3::X * 3000.0)).abs() < 1e-12 && av > 1.0);
+}
+
+
+// ------------------------------------------------------------------------- agrupamento das jovens
+
+#[test]
+fn young_stars_are_clustered_and_old_ones_are_not() {
+    let g = galaxy();
+    let lv = g.cluster_levels();
+    // supergigantes em grupos pequenos, anãs jovens só em complexos grandes
+    assert!(lv[0] >= 11 && lv[1] >= 11, "{lv:?}");
+    assert!(lv[9] >= 7 && lv[9] <= 10, "{lv:?}");
+    // Intensidade com a cascata ÷ densidade suave, por nó de 128 pc num bloco de 2 × 2 kpc em
+    // volta do Sol: espalhada (log-normal) na banda das gigantes B, ~1 numa banda dominada por
+    // anãs velhas.
+    let base = NodeKey::containing(SUN_POS, 9).unwrap();
+    let nodes: Vec<NodeKey> = (0..512u32).map(|i| NodeKey { level: 9, x: base.x - 8 + i % 16, y: base.y - 8 + (i / 16) % 16, z: base.z - 1 + i / 256 }).collect();
+    let log_ratio_sd = |band: usize| -> f64 {
+        let r: Vec<f64> = nodes
+            .iter()
+            .filter_map(|&n| {
+                let e = g.expected_node_stars(n);
+                let smooth: f64 = (0..N_POP).map(|p| e[p] * g.population(p).frac[band]).sum();
+                (smooth > 0.0).then(|| (g.expected_chunk_count(ck(band, n)) / smooth).ln())
+            })
+            .collect();
+        let m = r.iter().sum::<f64>() / r.len() as f64;
+        (r.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / r.len() as f64).sqrt()
+    };
+    let (sd2, sd16) = (log_ratio_sd(2), log_ratio_sd(16));
+    eprintln!("dp ln λ: banda 2 {sd2:.2}, banda 4 {:.2}, banda 9 {:.3}, banda 16 {sd16:.3}", log_ratio_sd(4), log_ratio_sd(9));
+    assert!(sd2 > 0.8, "banda 2: dp de ln(λ/λ_suave) = {sd2:.3}");
+    assert!(sd16 < 0.05, "banda 16: dp de ln(λ/λ_suave) = {sd16:.3}");
+    // e as estrelas geradas seguem: os 10% de nós de maior λ têm boa parte das estrelas
+    let mut lam: Vec<(f64, NodeKey)> = nodes.iter().map(|&n| (g.expected_chunk_count(ck(2, n)), n)).collect();
+    lam.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let count = |v: &[(f64, NodeKey)]| v.iter().map(|(_, n)| g.chunk_count(ck(2, *n))).sum::<u64>() as f64;
+    let (top, total) = (count(&lam[..lam.len() / 10]), count(&lam));
+    eprintln!("10% dos nós com {top} de {total} estrelas da banda 2");
+    assert!(total > 50.0 && top > 0.35 * total, "{top} de {total} nos 10% mais densos");
 }

@@ -9,7 +9,7 @@
 //!
 //! Regras de conversão (ver [`convert_row`]):
 //! * posição: `x,y,z` equatoriais do catálogo → [`sv_core::frame::equatorial_to_world`];
-//!   entradas sem distância válida (`dist` ≥ 100000 ou ≤ 0) são descartadas;
+//!   entradas sem distância válida (`dist` ≥ 100000 ou ≤ 0) vão para `unplaced` (se têm V);
 //! * `lum_v` da magnitude absoluta;
 //! * Teff de B−V ([`sv_core::stellar::teff_from_bv`]); exceções: classe M com subclasse explícita
 //!   (o B−V satura; usa-se a escala de temperatura do tipo espectral) e anãs brancas com índice
@@ -20,9 +20,14 @@
 //! * [`sv_core::StarKind`] pela classe de luminosidade do tipo espectral ou, faltando, pela
 //!   posição no diagrama HR ([`spect::kind_from_hr`]).
 //!
-//! Limitações conhecidas: não há correção de extinção/avermelhamento interestelar (estrelas
-//! distantes saem um pouco frias e fracas demais); distâncias são as do HYG (paralaxes do
-//! Hipparcos de 1997, ruins além de algumas centenas de pc); sistemas múltiplos seguem o HYG.
+//! * estrelas sem paralaxe útil (o HYG só dá distância até 990 pc, paralaxe ≥ ~1 mas) ficam em
+//!   [`Catalog::unplaced`], com direção e fotometria, para quem tiver um modelo da galáxia
+//!   estimar a distância ([`Catalog::place_unplaced`]);
+//! * a conversão usa as magnitudes OBSERVADAS; [`Catalog::apply_extinction`] desavermelha com
+//!   um modelo de poeira externo.
+//!
+//! Limitações conhecidas: distâncias são as do HYG (paralaxes do Hipparcos, ruins além de
+//! algumas centenas de pc); sistemas múltiplos seguem o HYG.
 
 mod cache;
 pub mod constellations;
@@ -31,11 +36,13 @@ pub mod spect;
 
 use std::path::{Path, PathBuf};
 
+use glam::DVec3;
+use rayon::prelude::*;
 use sv_core::frame::SUN_POS;
 use sv_core::Star;
 
 pub use constellations::{name_pt as constellation_name_pt, Constellation, Constellations, FigurePoint};
-pub use hyg::{bolometric_correction, convert_row, parse_csv, HygRow, INVALID_DIST_PC, WD_TYPICAL_RADIUS};
+pub use hyg::{bolometric_correction, convert_row, parse_csv, unplaced_row, HygRow, INVALID_DIST_PC, R_V, WD_TYPICAL_RADIUS};
 
 /// Nomes de arquivo procurados por [`find_hyg_file`], em ordem de preferência.
 pub const HYG_FILE_NAMES: &[&str] = &["hygdata_v41.csv", "hygdata_v41.csv.gz"];
@@ -91,8 +98,12 @@ pub struct StarNames {
     pub spect: String,
     /// Magnitude aparente V original do catálogo (vista da Terra).
     pub mag: f32,
-    /// Distância do Sol (pc) segundo o catálogo.
+    /// Índice de cor B−V original do catálogo (observado, com avermelhamento).
+    pub ci: Option<f32>,
+    /// Distância do Sol (pc) segundo o catálogo, ou estimada (ver `dist_estimated`).
     pub dist_pc: f64,
+    /// A distância não vem da paralaxe: foi estimada estatisticamente ([`Catalog::place_unplaced`]).
+    pub dist_estimated: bool,
 }
 
 impl StarNames {
@@ -122,6 +133,34 @@ impl StarNames {
 pub struct Catalog {
     pub stars: Vec<Star>,
     pub names: Vec<StarNames>,
+    /// Estrelas sem paralaxe útil, ainda sem posição (ver [`Catalog::place_unplaced`]).
+    pub unplaced: Vec<Unplaced>,
+    /// [`Catalog::apply_extinction`] já foi aplicada.
+    pub dereddened: bool,
+}
+
+/// Estrela do catálogo de que só se conhecem a direção e a fotometria (o HYG não dá distância
+/// quando a paralaxe é ausente, negativa ou menor que ~1 mas — a maior distância válida é
+/// 990 pc). São ~10 mil, 851 delas com V ≤ 7.5: quase todas supergigantes e gigantes distantes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unplaced {
+    /// Direção equatorial (unitária) Sol → estrela.
+    pub dir_eq: DVec3,
+    /// Nomes e fotometria (`mag`, `ci`, `spect`); `dist_pc` = 0 até ser colocada.
+    pub names: StarNames,
+}
+
+impl Unplaced {
+    /// Direção em coordenadas de mundo (unitária) Sol → estrela.
+    pub fn dir_world(&self) -> DVec3 {
+        (sv_core::frame::EQ_TO_GAL * self.dir_eq).normalize()
+    }
+
+    /// Teff e classe de luminosidade do tipo espectral, se houver.
+    pub fn spect_hints(&self) -> (Option<f64>, Option<sv_core::StarKind>) {
+        let sp = spect::parse_spect(&self.names.spect);
+        (sp.teff, sp.kind)
+    }
 }
 
 impl Catalog {
@@ -136,6 +175,61 @@ impl Catalog {
     /// Estrela e nomes pelo índice.
     pub fn get(&self, i: usize) -> Option<(&Star, &StarNames)> {
         Some((self.stars.get(i)?, self.names.get(i)?))
+    }
+
+    /// Desavermelha as estrelas com paralaxe: `av(pos)` é a extinção A_V do Sol até a posição
+    /// de mundo `pos`; M_V −= A_V e B−V −= A_V/[`R_V`], e Teff, raio e tipo são refeitos. As
+    /// magnitudes do HYG são as observadas — com a poeira —, e o render aplica a extinção de novo:
+    /// sem isto as estrelas do catálogo sairiam apagadas duas vezes. Idempotente (só a primeira
+    /// chamada tem efeito). O Sol e as estrelas colocadas por [`Catalog::place_unplaced`] (que
+    /// já saem desavermelhadas) ficam como estão.
+    pub fn apply_extinction(&mut self, av: impl Fn(DVec3) -> f64 + Sync) {
+        if self.dereddened {
+            return;
+        }
+        self.dereddened = true;
+        self.stars.par_iter_mut().zip(self.names.par_iter()).skip(1).for_each(|(s, n)| {
+            if n.dist_estimated {
+                return;
+            }
+            let a = av(s.pos);
+            if !(a > 0.0) {
+                return;
+            }
+            let absmag_obs = s.abs_mag();
+            if let Some((lum_v, teff, radius, kind)) = hyg::physical(absmag_obs - a, &n.spect, n.ci.map(|c| c as f64 - a / R_V)) {
+                (s.lum_v, s.teff, s.radius_rsun, s.kind) = (lum_v, teff, radius, kind);
+            }
+        });
+    }
+
+    /// Coloca as estrelas sem paralaxe: `f` devolve a distância (pc) e a extinção A_V até ela
+    /// (por exemplo sorteadas de uma posterior). A estrela entra desavermelhada, com
+    /// `names.dist_estimated`, no fim de `stars`/`names`. Devolve quantas foram colocadas; as
+    /// recusadas por `f` são descartadas.
+    pub fn place_unplaced(&mut self, f: impl Fn(&Unplaced) -> Option<(f64, f64)> + Sync) -> usize {
+        let unplaced = std::mem::take(&mut self.unplaced);
+        let placed: Vec<(Star, StarNames)> = unplaced
+            .par_iter()
+            .filter_map(|u| {
+                let (d, a) = f(u)?;
+                if !(d > 0.0 && d.is_finite()) {
+                    return None;
+                }
+                let n = &u.names;
+                let absmag = n.mag as f64 - 5.0 * (d / 10.0).log10() - a;
+                let (lum_v, teff, radius, kind) = hyg::physical(absmag, &n.spect, n.ci.map(|c| c as f64 - a / R_V))?;
+                let pos = SUN_POS + u.dir_world() * d;
+                Some((Star { pos, lum_v, teff, radius_rsun: radius, kind, catalog_index: 0 }, StarNames { dist_pc: d, dist_estimated: true, ..n.clone() }))
+            })
+            .collect();
+        let count = placed.len();
+        for (mut s, n) in placed {
+            s.catalog_index = self.stars.len() as u32;
+            self.stars.push(s);
+            self.names.push(n);
+        }
+        count
     }
 
     /// Distância (pc) da estrela `i` ao Sol, pela posição de mundo.

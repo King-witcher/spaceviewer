@@ -2,13 +2,15 @@
 //!
 //! Layout (little-endian, sem alinhamento):
 //! ```text
-//! cabeçalho (48 bytes):
+//! cabeçalho (52 bytes):
 //!   magic "SVHYGCAT" | versão u32 | n_estrelas u32 | tamanho_fonte u64 | mtime_s u64
-//!   | mtime_ns u32 | tamanho_blob u32 | impressão digital da conversão u64
+//!   | mtime_ns u32 | tamanho_blob u32 | impressão digital da conversão u64 | n_sem_paralaxe u32
 //! estrelas  (n × 40): pos [f64; 3] | lum_v f32 | teff f32 | raio f32 | kind u8 | 3 × 0
-//! nomes     (n × 36): hyg_id u32 | hip u32 | hd u32 | hr u32 (0 = ausente) | dist f64 | mag f32
-//!                     | constelação u8 | len(proper) u8 | len(bf) u8 | len(gliese) u8 | len(spect) u8
-//!                     | 3 × 0
+//! nomes     ((n + u) × 40): hyg_id u32 | hip u32 | hd u32 | hr u32 (0 = ausente) | dist f64
+//!                     | mag f32 | B−V f32 (NaN = ausente) | constelação u8 | len(proper) u8
+//!                     | len(bf) u8 | len(gliese) u8 | len(spect) u8 | flags u8 (1 = distância
+//!                     estimada) | 2 × 0
+//! sem paralaxe (u × 24): direção equatorial [f64; 3]
 //! blob      (tamanho_blob): textos UTF-8 concatenados na ordem proper, bf, gliese, spect
 //! ```
 //! O arquivo é lido de uma vez e decodificado em passada única; `catalog_index` não é gravado
@@ -22,16 +24,17 @@ use anyhow::{bail, ensure, Context, Result};
 use glam::DVec3;
 use sv_core::{Star, StarKind};
 
-use crate::{constellation_code, constellation_from_code, Catalog, StarNames};
+use crate::{constellation_code, constellation_from_code, Catalog, StarNames, Unplaced};
 
 const MAGIC: &[u8; 8] = b"SVHYGCAT";
 /// Versão do layout do arquivo. Mudanças na CONVERSÃO não precisam mexer aqui: são detectadas
 /// por [`conversion_fingerprint`].
-pub(crate) const FORMAT_VERSION: u32 = 2;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
-const HEADER_LEN: usize = 48;
+const HEADER_LEN: usize = 52;
 const STAR_LEN: usize = 40;
-const NAME_LEN: usize = 36;
+const NAME_LEN: usize = 40;
+const DIR_LEN: usize = 24;
 
 /// Impressão digital do código de conversão: converte uma grade fixa de linhas sintéticas
 /// (todas as combinações de brilho, cor e tipo espectral que exercitam os ramos de
@@ -132,10 +135,13 @@ pub(crate) fn encode(stamp: &SourceStamp, cat: &Catalog) -> Result<Vec<u8>> {
     ensure!(cat.stars.len() == cat.names.len(), "catálogo desalinhado");
     let n = cat.stars.len();
     ensure!(n <= u32::MAX as usize, "catálogo grande demais");
-    let blob_len: usize = cat.names.iter().map(|m| m.proper.len() + m.bf.len() + m.gliese.len() + m.spect.len()).sum();
+    let u = cat.unplaced.len();
+    ensure!(u <= u32::MAX as usize, "catálogo grande demais");
+    let all_names = || cat.names.iter().chain(cat.unplaced.iter().map(|p| &p.names));
+    let blob_len: usize = all_names().map(|m| m.proper.len() + m.bf.len() + m.gliese.len() + m.spect.len()).sum();
     ensure!(blob_len <= u32::MAX as usize, "blob de nomes grande demais");
 
-    let mut out = Vec::with_capacity(HEADER_LEN + n * (STAR_LEN + NAME_LEN) + blob_len);
+    let mut out = Vec::with_capacity(HEADER_LEN + n * STAR_LEN + (n + u) * NAME_LEN + u * DIR_LEN + blob_len);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(n as u32).to_le_bytes());
@@ -144,6 +150,7 @@ pub(crate) fn encode(stamp: &SourceStamp, cat: &Catalog) -> Result<Vec<u8>> {
     out.extend_from_slice(&stamp.mtime_nanos.to_le_bytes());
     out.extend_from_slice(&(blob_len as u32).to_le_bytes());
     out.extend_from_slice(&stamp.conversion.to_le_bytes());
+    out.extend_from_slice(&(u as u32).to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
     for s in &cat.stars {
@@ -155,7 +162,7 @@ pub(crate) fn encode(stamp: &SourceStamp, cat: &Catalog) -> Result<Vec<u8>> {
         out.extend_from_slice(&s.radius_rsun.to_le_bytes());
         out.extend_from_slice(&[s.kind as u8, 0, 0, 0]);
     }
-    for m in &cat.names {
+    for m in all_names() {
         let len8 = |s: &str| u8::try_from(s.len()).map_err(|_| anyhow::anyhow!("texto com mais de 255 bytes: {s:?}"));
         out.extend_from_slice(&m.hyg_id.to_le_bytes());
         for id in [m.hip, m.hd, m.hr] {
@@ -163,18 +170,24 @@ pub(crate) fn encode(stamp: &SourceStamp, cat: &Catalog) -> Result<Vec<u8>> {
         }
         out.extend_from_slice(&m.dist_pc.to_le_bytes());
         out.extend_from_slice(&m.mag.to_le_bytes());
+        out.extend_from_slice(&m.ci.unwrap_or(f32::NAN).to_le_bytes());
         out.extend_from_slice(&[
             constellation_code(m.con),
             len8(&m.proper)?,
             len8(&m.bf)?,
             len8(&m.gliese)?,
             len8(&m.spect)?,
-            0,
+            m.dist_estimated as u8,
             0,
             0,
         ]);
     }
-    for m in &cat.names {
+    for p in &cat.unplaced {
+        for c in p.dir_eq.to_array() {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for m in all_names() {
         for s in [&m.proper, &m.bf, &m.gliese, &m.spect] {
             out.extend_from_slice(s.as_bytes());
         }
@@ -199,10 +212,12 @@ pub(crate) fn decode(bytes: &[u8], stamp: &SourceStamp) -> Result<Option<Catalog
         return Ok(None);
     }
     let blob_len = u32_at(bytes, 36) as usize;
+    let u = u32_at(bytes, 48) as usize;
     let stars_end = HEADER_LEN + n * STAR_LEN;
-    let names_end = stars_end + n * NAME_LEN;
-    ensure!(bytes.len() == names_end + blob_len, "tamanho inesperado (arquivo truncado?)");
-    let blob = std::str::from_utf8(&bytes[names_end..]).context("blob de nomes não é UTF-8")?;
+    let names_end = stars_end + (n + u) * NAME_LEN;
+    let dirs_end = names_end + u * DIR_LEN;
+    ensure!(bytes.len() == dirs_end + blob_len, "tamanho inesperado (arquivo truncado?)");
+    let blob = std::str::from_utf8(&bytes[dirs_end..]).context("blob de nomes não é UTF-8")?;
 
     let mut stars = Vec::with_capacity(n);
     for (i, r) in bytes[HEADER_LEN..stars_end].chunks_exact(STAR_LEN).enumerate() {
@@ -217,7 +232,7 @@ pub(crate) fn decode(bytes: &[u8], stamp: &SourceStamp) -> Result<Option<Catalog
         });
     }
 
-    let mut names = Vec::with_capacity(n);
+    let mut names = Vec::with_capacity(n + u);
     let mut cursor = 0usize;
     let mut take = |len: u8| -> Result<String> {
         let end = cursor + len as usize;
@@ -227,10 +242,11 @@ pub(crate) fn decode(bytes: &[u8], stamp: &SourceStamp) -> Result<Option<Catalog
     };
     let id = |v: u32| (v != 0).then_some(v);
     for r in bytes[stars_end..names_end].chunks_exact(NAME_LEN) {
-        let proper = take(r[29])?;
-        let bf = take(r[30])?;
-        let gliese = take(r[31])?;
-        let spect = take(r[32])?;
+        let proper = take(r[33])?;
+        let bf = take(r[34])?;
+        let gliese = take(r[35])?;
+        let spect = take(r[36])?;
+        let ci = f32_at(r, 28);
         names.push(StarNames {
             hyg_id: u32_at(r, 0),
             proper,
@@ -239,14 +255,22 @@ pub(crate) fn decode(bytes: &[u8], stamp: &SourceStamp) -> Result<Option<Catalog
             hd: id(u32_at(r, 8)),
             hr: id(u32_at(r, 12)),
             gliese,
-            con: constellation_from_code(r[28]),
+            con: constellation_from_code(r[32]),
             spect,
             mag: f32_at(r, 24),
+            ci: (!ci.is_nan()).then_some(ci),
             dist_pc: f64_at(r, 16),
+            dist_estimated: r[37] & 1 != 0,
         });
     }
     ensure!(cursor == blob.len(), "blob de nomes com sobra");
-    Ok(Some(Catalog { stars, names }))
+    let unplaced_names = names.split_off(n);
+    let unplaced = bytes[names_end..dirs_end]
+        .chunks_exact(DIR_LEN)
+        .zip(unplaced_names)
+        .map(|(r, names)| Unplaced { dir_eq: DVec3::new(f64_at(r, 0), f64_at(r, 8), f64_at(r, 16)), names })
+        .collect();
+    Ok(Some(Catalog { stars, names, unplaced, dereddened: false }))
 }
 
 /// Lê o cache em `path`. `Ok(None)` se não existir ou estiver desatualizado.
@@ -281,7 +305,8 @@ mod tests {
                    0,,,,,,Sol,0.0,-26.7,4.85,G2V,0.656,0.000005,0.0,0.0,\n\
                    7,32349,48915,2491,Gl 244A,\"9Alp CMa\",Sirius,2.6371,-1.44,1.454,A0m...,0.009,-0.494323,2.476731,-0.758485,CMa\n\
                    8,,,,NN 3001,,,10.0,12.0,12.0,DA4,,10.0,0.0,0.0,\n\
-                   9,9,,,,,Estrela Ω,20.0,8.0,6.495,K5V,1.15,0.0,20.0,0.0,Oct\n";
+                   9,9,,,,,Estrela Ω,20.0,8.0,6.495,K5V,1.15,0.0,20.0,0.0,Oct\n\
+                   10,10,,,,,Longe,100000.0,6.5,,B1Ia,0.2,0.0,0.0,100000.0,Cyg\n";
         crate::hyg::parse_csv(csv).unwrap()
     }
 
@@ -304,6 +329,11 @@ mod tests {
         assert_eq!(back.names, cat.names);
         assert_eq!(back.names[3].proper, "Estrela Ω");
         assert_eq!(back.stars[2].kind, StarKind::WhiteDwarf);
+        assert_eq!(back.unplaced, cat.unplaced);
+        assert_eq!(back.unplaced.len(), 1);
+        assert_eq!(back.unplaced[0].names.proper, "Longe");
+        assert!(back.unplaced[0].names.dist_estimated);
+        assert_eq!(back.names[1].ci, Some(0.009));
     }
 
     #[test]
@@ -331,7 +361,7 @@ mod tests {
         assert!(decode(&k, &STAMP).is_err());
         // comprimento de texto adulterado
         let mut l = bytes.clone();
-        l[HEADER_LEN + 4 * STAR_LEN + 29] += 1;
+        l[HEADER_LEN + 4 * STAR_LEN + 33] += 1;
         assert!(decode(&l, &STAMP).is_err());
     }
 }

@@ -149,8 +149,22 @@ cima neste passe.
   `d_vis` da câmera. O nível depende só de `m_lim`, então o número de chunks fica em poucos
   milhares em qualquer exposição e o culling de frustum funciona. Quando a exposição muda de
   nível, o app carrega o nível novo em segundo plano e troca a banda inteira de uma vez.
-* Catálogo HYG: estrelas reais entram pela (banda, posição). Procedurais cuja magnitude aparente
-  vista do Sol seria mais brilhante que a completeza do catálogo (≈ 7.5) são descartadas.
+* Agrupamento das jovens: a população do disco fino jovem (0–150 Myr) segue uma cascata
+  multiplicativa log-normal conservativa (σ = 0.7 por nível, dimensão de correlação ≈ 2.3, a
+  das regiões de formação estelar): em cada repartição de nós de 1 kpc até 1 pc o peso de cada
+  filho é multiplicado por exp(σ·g), g sorteado pela chave do filho e igual para todas as
+  bandas (estrelas de todas as massas nascem nos mesmos complexos/associações/aglomerados). A
+  estrutura menor que 1 pc + 1 pc/Myr × (idade mediana da banda) é apagada (dispersão): as
+  supergigantes ficam em grupos de ~16 pc, as anãs jovens só em complexos de ≥ 128 pc. Dentro
+  das folhas as estrelas descem a mesma cascata (multinomial até o nível de corte).
+* Catálogo HYG (ver `sv_galaxy::sun`): as magnitudes do HYG são observadas, então o catálogo é
+  desavermelhado com a extinção do modelo vista do Sol (tabela direção × log d); as ~10 mil
+  estrelas sem paralaxe útil (o HYG só dá distância até 990 pc) recebem uma distância sorteada
+  da posterior d | (V, tipo espectral, direção, paralaxe < 1 mas) com o próprio modelo como
+  prior. As procedurais são afinadas pela completeza do catálogo p(m_obs, d) = catálogo/modelo
+  por caixa de magnitude observada × distância: nenhuma mais brilhante que V = 7.5 observada
+  vista do Sol, e as mais fracas mantidas com probabilidade 1 − p, de modo que catálogo +
+  procedurais reproduz a contagem do modelo em toda caixa (exemplo `catalog_vs_model`).
 * Orçamento: se a seleção passar de `max_stars`, usa-se um `m_lim` efetivo menor (o mesmo valor
   vai para o corte por estrela e para a luz não resolvida, integrada na GPU num cubemap; tecla U).
   Com campo estreito o texel do cubemap cobre dezenas de pixels: um mapa de detalhe alinhado à
@@ -201,7 +215,10 @@ cima da imagem (`src/ui/constellations.rs`), custo de CPU desprezível.
 * Memória de CPU: o app guarda `Vec<Star>` (48 B) de todo chunk carregado para estrelas próximas
   e seleção por clique; dá para manter só perto da câmera e regenerar sob demanda.
 * Custo de CPU por quadro (~2 ms com ~7 mil chunks): culling e HUD ainda sem otimização.
-* 851 estrelas brilhantes do HYG sem paralaxe estão fora; Teff por B−V é grosseira em gigantes.
+* Teff por B−V é grosseira em gigantes; as distâncias das estrelas sem paralaxe são estatísticas
+  (posterior do modelo), não medidas — Gaia resolveria.
+* O excesso local de estrelas luminosas (Cinturão de Gould, ~1.5–2× a média do modelo para
+  M_V < −4 dentro de 500 pc) e o déficit de gigantes do clump vermelho no modelo (~30%) seguem.
 * Braços espirais perfeitamente regulares; falta irregularidade e a barra pouco aparece.
 * Correção bolométrica de anãs frias está duplicada em `sv-catalog` e `sv-galaxy`; unificar em
   `sv-core`.

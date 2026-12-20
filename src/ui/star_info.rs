@@ -232,6 +232,9 @@ pub fn build(catalog: &sv_catalog::Catalog, galaxy: &Galaxy, s: &Star, cam: DVec
             );
         }
         row!("Origem", "catálogo HYG".into());
+        if n.dist_estimated {
+            row!("", "sem paralaxe: distância estimada".into());
+        }
     } else {
         row!("Origem", "galáxia procedural".into());
     }
@@ -284,7 +287,8 @@ pub fn build(catalog: &sv_catalog::Catalog, galaxy: &Galaxy, s: &Star, cam: DVec
     row!("Distância", format_distance_ly(d));
     let d_sun = (s.pos - SUN_POS).length();
     if s.catalog_index != 0 {
-        row!("Do Sol", format_distance_ly(d_sun));
+        let est = names.is_some_and(|n| n.dist_estimated);
+        row!("Do Sol", format!("{}{}", if est { "≈ " } else { "" }, format_distance_ly(d_sun)));
     }
     if d < 1.0 {
         // perto: em raios da estrela também ajuda a ter noção

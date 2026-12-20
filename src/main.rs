@@ -252,6 +252,32 @@ impl ExposureHistory {
     }
 }
 
+/// Galáxia + catálogo coerentes: o catálogo é desavermelhado com o modelo de poeira (as
+/// magnitudes do HYG são as observadas e o render aplica a extinção), as estrelas sem paralaxe
+/// recebem uma distância sorteada da posterior do modelo, e as procedurais são afinadas pela
+/// completeza do catálogo vista do Sol.
+fn build_galaxy(catalog: &mut sv_catalog::Catalog) -> Galaxy {
+    let mut galaxy = Galaxy::new(Vec::new(), f64::NEG_INFINITY);
+    if catalog.is_empty() {
+        return galaxy;
+    }
+    let t0 = Instant::now();
+    // tabela de extinção construída aqui, fora das closures paralelas abaixo (dentro delas os
+    // outros threads do pool ficariam parados esperando a inicialização)
+    sv_galaxy::sun::sun_extinction();
+    catalog.apply_extinction(sv_galaxy::sun_av);
+    let n = catalog.unplaced.len();
+    let placed = catalog.place_unplaced(|u| {
+        let (teff_spect, kind) = u.spect_hints();
+        let h = sv_core::octree::splitmix64(u.names.hyg_id as u64 ^ 0x0D15_7A9C);
+        let u01 = (h >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        galaxy.estimate_distance(&sv_galaxy::DistanceQuery { dir: u.dir_world(), v: u.names.mag as f64, bv: u.names.ci.map(f64::from), teff_spect, kind, u: u01 })
+    });
+    log::info!("catálogo: desavermelhado e {placed} de {n} estrelas sem paralaxe colocadas em {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    galaxy.set_catalog(catalog.stars.clone(), sv_catalog::completeness_mag());
+    galaxy
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args()?;
@@ -347,15 +373,14 @@ fn main() -> Result<()> {
 
     // Catálogo real + galáxia procedural.
     let t0 = Instant::now();
-    let catalog = match sv_catalog::find_hyg_file() {
+    let mut catalog = match sv_catalog::find_hyg_file() {
         Some(p) => sv_catalog::load_hyg(&p).with_context(|| format!("lendo {}", p.display()))?,
         None => {
             log::warn!("catálogo HYG não encontrado (data/hyg); só estrelas procedurais");
-            sv_catalog::Catalog { stars: Vec::new(), names: Vec::new() }
+            sv_catalog::Catalog::default()
         }
     };
-    let m_complete = if catalog.stars.is_empty() { f64::NEG_INFINITY } else { sv_catalog::completeness_mag() };
-    let galaxy = Arc::new(Galaxy::new(catalog.stars.clone(), m_complete));
+    let galaxy = Arc::new(build_galaxy(&mut catalog));
     let constellations = sv_catalog::Constellations::load(&catalog).context("constelações")?;
     log::info!("catálogo ({} estrelas) + galáxia prontos em {:.0} ms", catalog.stars.len(), t0.elapsed().as_secs_f64() * 1e3);
     let mut streamer = Streamer::new(galaxy.clone());
