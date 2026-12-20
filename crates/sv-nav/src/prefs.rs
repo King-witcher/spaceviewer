@@ -32,6 +32,10 @@ pub struct Prefs {
     pub e_min: f64,
     /// Orçamento de estrelas carregadas (milhões).
     pub budget_m: f64,
+    /// Constelações: figuras (linhas entre as estrelas), limites (regiões da IAU) e nomes.
+    pub const_figures: bool,
+    pub const_bounds: bool,
+    pub const_names: bool,
     pub auto: AutoExposureConfig,
 }
 
@@ -53,6 +57,9 @@ impl Default for Prefs {
             show_perf: true,
             e_min: 2e-4,
             budget_m: 6.0,
+            const_figures: false,
+            const_bounds: false,
+            const_names: true,
             auto: AutoExposureConfig::default(),
         }
     }
@@ -125,6 +132,9 @@ impl Prefs {
                 "tela_cheia" => flag(&mut p.fullscreen),
                 "mostrar_desempenho" => flag(&mut p.show_perf),
                 "exposicao_automatica" => flag(&mut p.auto.enabled),
+                "constelacoes_figuras" => flag(&mut p.const_figures),
+                "constelacoes_limites" => flag(&mut p.const_bounds),
+                "constelacoes_nomes" => flag(&mut p.const_names),
                 "cor" => match v {
                     "espaco" | "espaço" => p.white_balance = WhiteBalance::SunWhite,
                     "terra" => p.white_balance = WhiteBalance::D65,
@@ -175,7 +185,10 @@ impl Prefs {
              auto_max = {}\n\
              auto_compensacao = {}\n\
              auto_tempo_clarear = {}\n\
-             auto_tempo_escurecer = {}\n",
+             auto_tempo_escurecer = {}\n\
+             constelacoes_figuras = {}\n\
+             constelacoes_limites = {}\n\
+             constelacoes_nomes = {}\n",
             self.fov_deg,
             self.m_white,
             b(self.motion_blur),
@@ -196,6 +209,9 @@ impl Prefs {
             self.auto.bias_mag,
             self.auto.tau_brighten_s,
             self.auto.tau_darken_s,
+            b(self.const_figures),
+            b(self.const_bounds),
+            b(self.const_names),
         )
     }
 }
@@ -247,6 +263,8 @@ mod tests {
         p.auto.enabled = true;
         p.auto.bias_mag = -0.75;
         p.auto.tau_brighten_s = 1.5;
+        p.const_figures = true;
+        p.const_names = false;
         let (q, warn) = Prefs::parse(&p.to_text());
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(p, q);

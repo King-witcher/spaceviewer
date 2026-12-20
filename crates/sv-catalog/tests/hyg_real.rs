@@ -246,3 +246,44 @@ fn cache_roundtrip_on_disk() {
     assert_eq!(std::fs::read(&cache).unwrap(), good);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn constellations_with_real_catalog() {
+    use sv_catalog::{Constellations, FigurePoint};
+    let Some(cat) = catalog() else { return };
+    let c = Constellations::load(cat).unwrap();
+    let points: usize = c.list.iter().map(|k| k.figure_points().len()).sum();
+    eprintln!("figuras: {points} vértices, {} sem estrela, casamento até {:.3}°", c.unmatched, c.max_match_deg);
+    for k in &c.list {
+        for p in k.figure_points() {
+            if let FigurePoint::Dir(d) = p {
+                eprintln!("  {} sem estrela: {d:?}", k.abbr);
+            }
+        }
+    }
+    assert!(c.unmatched <= 12, "{} vértices sem estrela", c.unmatched);
+    assert!(c.max_match_deg < 0.01, "{}", c.max_match_deg);
+    // As figuras ligam as estrelas certas.
+    let ori = &c.list[c.index_of("Ori").unwrap()];
+    let pts = ori.figure_points();
+    for name in ["Betelgeuse", "Rigel", "Bellatrix", "Alnitak", "Alnilam", "Mintaka", "Saiph"] {
+        assert!(pts.contains(&FigurePoint::Star(star(cat, name) as u32)), "{name} fora da figura de Órion");
+    }
+    let cru = &c.list[c.index_of("Cru").unwrap()];
+    assert!(cru.figure_points().contains(&FigurePoint::Star(star(cat, "Acrux") as u32)));
+    // Região de cada estrela brilhante = constelação do HYG.
+    let (mut total, mut wrong) = (0, Vec::new());
+    for (i, n) in cat.names.iter().enumerate().skip(1) {
+        if n.mag > 6.0 || n.con.is_empty() {
+            continue;
+        }
+        total += 1;
+        let got = c.at(cat.stars[i].pos - SUN_POS).map(|k| c.list[k].abbr);
+        if got != Some(n.con) {
+            wrong.push((n.display_name(), n.con, got));
+        }
+    }
+    // ρ Aql discorda de verdade: o movimento próprio a levou para o Delfim em 1992.
+    eprintln!("regiões: {} de {total} estrelas até V=6 discordam do HYG: {:?}", wrong.len(), &wrong[..wrong.len().min(10)]);
+    assert!(wrong.len() * 1000 <= total, "{} de {total}", wrong.len());
+}

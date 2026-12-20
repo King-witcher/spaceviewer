@@ -223,7 +223,13 @@ pub fn build(catalog: &sv_catalog::Catalog, galaxy: &Galaxy, s: &Star, cam: DVec
             row!(if i == 0 { "Designações" } else { "" }, chunk.join(" · "));
         }
         if !n.con.is_empty() {
-            row!("Constelação", n.con.to_owned());
+            row!(
+                "Constelação",
+                match sv_catalog::constellation_name_pt(n.con) {
+                    Some(pt) => format!("{pt} ({})", n.con),
+                    None => n.con.to_owned(),
+                }
+            );
         }
         row!("Origem", "catálogo HYG".into());
     } else {

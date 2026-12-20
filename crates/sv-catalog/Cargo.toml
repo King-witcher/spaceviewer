@@ -9,3 +9,4 @@ glam.workspace = true
 anyhow.workspace = true
 log.workspace = true
 flate2 = "1"
+serde_json = "1"

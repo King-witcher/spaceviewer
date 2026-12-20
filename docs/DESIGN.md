@@ -164,6 +164,25 @@ cima neste passe.
   Espelho GLSL
   (`sv_galaxy::GALAXY_MODEL_GLSL`). Aplicada no render: campo de extinção octaédrico centrado na câmera (apaga e avermelha as estrelas desenhadas) e o mesmo modelo dentro da integração da luz não resolvida (tecla P).
 
+## Constelações
+
+Dados do d3-celestial (`data/constellations/`), em `sv_catalog::constellations`; desenho em egui por
+cima da imagem (`src/ui/constellations.rs`), custo de CPU desprezível.
+
+* **Figuras** (tecla L): cada vértice é casado com a estrela do HYG na mesma direção vista do Sol
+  (todos a menos de 0.002°; 12 de 767 sem estrela no catálogo — sem paralaxe — ficam no infinito).
+  As linhas ligam as posições 3D reais, então a figura se deforma quando a câmera sai de perto do Sol.
+* **Limites** (tecla K): as fronteiras de Delporte são arcos de RA ou Dec constante em B1875; os
+  vértices voltam a B1875 (precessão IAU 1976), os arcos são interpolados lá (passo 1°) e trechos
+  repetidos entre vizinhas são unidos. Ficam no infinito (direções vistas do Sol), em qualquer lugar.
+* **Destaque**: a constelação sob o mouse (ou a da estrela selecionada) tem a região preenchida
+  (corte no plano da câmera + retângulo da tela, triangulação por orelhas). "Em que constelação está
+  esta direção" usa o número de voltas do anel em torno da direção; os testes conferem que as 88
+  regiões cobrem o céu sem sobreposição e que 4964 das 4965 estrelas até V = 6 caem na constelação
+  do HYG (a exceção, ρ Aql, passou para o Delfim em 1992 pelo movimento próprio).
+* Projeção: um segmento 3D e o arco entre as duas direções vistas da câmera cobrem os mesmos raios,
+  então tudo vira corda entre vetores unitários, cortada em `z = −0.02`.
+
 ## Pendências conhecidas
 
 * Luz não resolvida: raymarch em baixa resolução pelo mesmo modelo de densidade (espelho GLSL) com

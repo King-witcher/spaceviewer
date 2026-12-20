@@ -52,6 +52,7 @@ struct Args {
     open_settings: bool,
     show_help: bool,
     show_debug: bool,
+    constellations: Option<String>,
 }
 
 const HELP_TEXT: &str = "\
@@ -64,6 +65,7 @@ spaceviewer [opções]
   --auto-exposure | --manual-exposure
   --motion-blur | --no-motion-blur
   --instrument telescopio|olho  --filter todas|catalogo|bayer|nome
+  --constellations L            constelações: lista com figuras, limites, nomes (ou nada)
   --budget milhões              orçamento de estrelas
   --from x,y,z (pc, mundo)      --look l,b (graus galácticos)
   --select NOME                 seleciona uma estrela do catálogo (e olha para ela se não houver --look)
@@ -100,6 +102,7 @@ fn parse_args() -> Result<Args> {
         open_settings: false,
         show_help: false,
         show_debug: false,
+        constellations: None,
     };
     let mut it = std::env::args().skip(1);
     let nums = |s: &str| -> Result<Vec<f64>> {
@@ -145,6 +148,7 @@ fn parse_args() -> Result<Args> {
             "--open-settings" => a.open_settings = true,
             "--show-help" => a.show_help = true,
             "--debug-overlay" => a.show_debug = true,
+            "--constellations" => a.constellations = Some(val()?),
             "--bench" => {
                 a.bench = Some(val()?.parse()?);
                 a.hidden = true;
@@ -293,6 +297,20 @@ fn main() -> Result<()> {
         Some("olho") | Some("eye") => prefs.instrument = "olho".into(),
         Some(o) => return Err(anyhow!("--instrument {o}: use telescopio ou olho")),
     }
+    if let Some(list) = &args.constellations {
+        prefs.const_figures = false;
+        prefs.const_bounds = false;
+        prefs.const_names = false;
+        for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match item {
+                "figuras" | "linhas" | "lines" => prefs.const_figures = true,
+                "limites" | "bounds" => prefs.const_bounds = true,
+                "nomes" | "names" => prefs.const_names = true,
+                "nada" | "none" => {}
+                o => return Err(anyhow!("--constellations {o}: use figuras, limites, nomes ou nada")),
+            }
+        }
+    }
     let start_prefs = prefs.clone();
 
     // Deixa dois núcleos livres para o laço principal e a thread de seleção.
@@ -338,6 +356,7 @@ fn main() -> Result<()> {
     };
     let m_complete = if catalog.stars.is_empty() { f64::NEG_INFINITY } else { sv_catalog::completeness_mag() };
     let galaxy = Arc::new(Galaxy::new(catalog.stars.clone(), m_complete));
+    let constellations = sv_catalog::Constellations::load(&catalog).context("constelações")?;
     log::info!("catálogo ({} estrelas) + galáxia prontos em {:.0} ms", catalog.stars.len(), t0.elapsed().as_secs_f64() * 1e3);
     let mut streamer = Streamer::new(galaxy.clone());
 
@@ -393,6 +412,8 @@ fn main() -> Result<()> {
     let mut dragging = false;
     let mut drag_px = 0.0f32;
     let mut down_pos = (0.0f32, 0.0f32);
+    // Mouse sobre a janela (pixels do alvo), para destacar a constelação sob ele.
+    let mut mouse_px: Option<(f32, f32)> = None;
     let mut last = Instant::now();
     let mut frame_no = 0u64;
     let mut shot_no = 0u32;
@@ -433,13 +454,17 @@ fn main() -> Result<()> {
                     let min = window.is_minimized();
                     renderer.resize(if min { 0 } else { nw }, if min { 0 } else { nh });
                 }
-                Event::Window { win_event: WindowEvent::MouseLeave, .. } => hud.pointer_gone(),
+                Event::Window { win_event: WindowEvent::MouseLeave, .. } => {
+                    hud.pointer_gone();
+                    mouse_px = None;
+                }
                 Event::MouseMotion { x, y, xrel, yrel, .. } => {
                     if dragging {
                         drag_px += xrel.abs() + yrel.abs();
                         input.look += Vec2::new(xrel, -yrel) * look_scale;
                     } else {
                         hud.pointer_moved(x * px_per_win / ppp, y * px_per_win / ppp);
+                        mouse_px = Some((x * px_per_win, y * px_per_win));
                     }
                 }
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
@@ -559,6 +584,14 @@ fn main() -> Result<()> {
                             let f = StarFilter::from_key(&prefs.star_filter).unwrap_or(StarFilter::All).next();
                             prefs.star_filter = f.key().to_owned();
                             ui_state.toast(now_t, format!("Estrelas: {}", f.label()));
+                        }
+                        Keycode::L => {
+                            prefs.const_figures = !prefs.const_figures;
+                            ui_state.toast(now_t, format!("Figuras das constelações {}", if prefs.const_figures { "ligadas" } else { "desligadas" }));
+                        }
+                        Keycode::K => {
+                            prefs.const_bounds = !prefs.const_bounds;
+                            ui_state.toast(now_t, format!("Limites das constelações {}", if prefs.const_bounds { "ligados" } else { "desligados" }));
                         }
                         Keycode::I => {
                             prefs.instrument = if prefs.instrument == "olho" { "telescopio".into() } else { "olho".into() };
@@ -749,13 +782,27 @@ fn main() -> Result<()> {
             controller.set_nearest_distance(n.dist);
         }
 
+        // Direção de mundo de um pixel da tela.
+        let pixel_dir = |px: f32, py: f32| {
+            cam.orient * DVec3::new((2.0 * px as f64 / w as f64 - 1.0) * tan_x, -(2.0 * py as f64 / h as f64 - 1.0) * tan_y, -1.0).normalize()
+        };
+
         // Seleção por clique.
         if let Some((px, py)) = click {
-            let dc = DVec3::new((2.0 * px as f64 / w as f64 - 1.0) * tan_x, -(2.0 * py as f64 / h as f64 - 1.0) * tan_y, -1.0).normalize();
-            let dir = cam.orient * dc;
             let max_angle = 12.0 * 2.0 * tan_y / h as f64;
-            selected = streamer.pick(cam.pos, dir, max_angle, k, 4.0 * e_cut_v as f64);
+            selected = streamer.pick(cam.pos, pixel_dir(px, py), max_angle, k, 4.0 * e_cut_v as f64);
         }
+
+        // Constelação destacada: a que está sob o mouse ou, sem ela, a da estrela selecionada
+        // (pela direção vista do Sol, como os limites).
+        let sky_on = prefs.const_figures || prefs.const_bounds;
+        let hover = match mouse_px {
+            Some((px, py)) if sky_on && !dragging && !ui_state.modal_open() && !hud.wants_pointer() => {
+                constellations.at(pixel_dir(px, py)).map(|c| (c, egui::pos2(px / ppp, py / ppp)))
+            }
+            _ => None,
+        };
+        let highlight = hover.map(|h| h.0).or_else(|| selected.and_then(|s| constellations.at(s.pos - SUN_POS)));
 
         // Ficha da estrela (refeita quando a estrela muda ou, com a câmera andando, ~3×/s).
         match selected {
@@ -842,6 +889,21 @@ fn main() -> Result<()> {
                 filter: streamer.filter(),
                 m_white_now: m_white,
                 screen_pts: egui::vec2(w as f32 / ppp, h as f32 / ppp),
+                sky: sky_on.then(|| ui::constellations::Overlay {
+                    data: &constellations,
+                    catalog: &catalog,
+                    view: ui::constellations::SkyView {
+                        cam: cam.pos,
+                        view,
+                        size: egui::vec2(w as f32 / ppp, h as f32 / ppp),
+                        focal: 0.5 * h as f64 / tan_y / ppp as f64,
+                    },
+                    figures: prefs.const_figures,
+                    bounds: prefs.const_bounds,
+                    names: prefs.const_names,
+                    highlight,
+                    pointer: hover.map(|h| h.1),
+                }),
             };
             let mut actions = Vec::new();
             let frame_ui = hud.run((w, h), ppp, |ui| actions = ui::draw(ui, &mut ui_state, &info, &mut prefs));

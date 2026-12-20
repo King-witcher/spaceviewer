@@ -17,7 +17,8 @@ cargo run --release -- --help
 
 Abre em tela cheia (sem borda); `--windowed` (com `--res LxA`) abre em janela. A tela fica limpa:
 velocidade-destino embaixo no centro, fps/CPU no canto superior direito, o filtro de estrelas no
-superior esquerdo e, com uma estrela selecionada, a ficha dela à direita.
+superior esquerdo (com as constelações: figuras, limites e nomes) e, com uma estrela selecionada, a ficha
+dela à direita.
 
 | Entrada | Ação |
 |---|---|
@@ -35,6 +36,7 @@ superior esquerdo e, com uma estrela selecionada, a ficha dela à direita.
 | P / U | poeira (extinção e avermelhamento) / luz não resolvida (estrelas fracas como brilho difuso) |
 | I | instrumento: Hubble fiel (4 picos) ⇄ olho fiel; também `--instrument telescopio\|olho` |
 | N | quais estrelas aparecem: todas → catálogo HYG → Bayer/Flamsteed ou nome → só com nome próprio (também `--filter todas\|catalogo\|bayer\|nome`) |
+| L / K | constelações: figuras (linhas entre as estrelas) / limites (a região de cada uma); fica destacada a que está sob o mouse ou a da estrela selecionada |
 | Esc | menu de configurações (pausa a navegação; tem o botão Sair) |
 | F1 / F2 / F3 | ajuda / esconder toda a interface / painel técnico (m_lim, blocos, tempos de GPU) |
 | F11 / F12 | tela cheia / screenshot em `screenshots/` |
@@ -46,7 +48,7 @@ manual (m 3). A exposição automática (`--auto-exposure`) adapta-se à luz par
 limite mais escuro e um mais claro, com tempos diferentes para clarear e escurecer.
 
 Capturas da interface: `--screenshot f.png` aceita `--select Sirius [--approach 0.05]`, `--open-settings`,
-`--show-help` e `--debug-overlay`.
+`--show-help`, `--debug-overlay` e `--constellations figuras,limites,nomes`.
 
 ## Testes e medições
 
@@ -59,3 +61,5 @@ cargo run --release -p sv-galaxy --example diagnostics
 ```
 
 Dados: `data/hyg/` contém o HYG Database v4.1 (CC BY-SA 4.0, ver `data/hyg/README.md`).
+`data/constellations/` contém as figuras e os limites das constelações do d3-celestial (BSD, ver
+`data/constellations/README.md`).

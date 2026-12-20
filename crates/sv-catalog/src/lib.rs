@@ -25,6 +25,7 @@
 //! Hipparcos de 1997, ruins além de algumas centenas de pc); sistemas múltiplos seguem o HYG.
 
 mod cache;
+pub mod constellations;
 mod hyg;
 pub mod spect;
 
@@ -33,6 +34,7 @@ use std::path::{Path, PathBuf};
 use sv_core::frame::SUN_POS;
 use sv_core::Star;
 
+pub use constellations::{name_pt as constellation_name_pt, Constellation, Constellations, FigurePoint};
 pub use hyg::{bolometric_correction, convert_row, parse_csv, HygRow, INVALID_DIST_PC, WD_TYPICAL_RADIUS};
 
 /// Nomes de arquivo procurados por [`find_hyg_file`], em ordem de preferência.

@@ -2,6 +2,7 @@
 //! outro, ficha da estrela selecionada, menu de configurações (Esc), ajuda (F1) e painel técnico
 //! (F3). Tudo aqui só desenha e edita estado; quem aplica as mudanças é o laço principal.
 
+pub mod constellations;
 pub mod star_info;
 
 use sv_nav::{format_speed, Prefs, WhiteBalance};
@@ -57,6 +58,8 @@ pub struct FrameInfo<'a> {
     /// Exposição em uso (`m_white`, com a compensação).
     pub m_white_now: f64,
     pub screen_pts: Vec2,
+    /// Constelações a desenhar (com as figuras ou os limites ligados).
+    pub sky: Option<constellations::Overlay<'a>>,
 }
 
 /// Pedidos da interface ao laço principal.
@@ -82,7 +85,7 @@ pub fn semibold(size: f32) -> FontId {
 }
 
 /// Texto branco com contorno escuro (legível sobre a Via Láctea).
-fn outlined(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32) -> egui::Rect {
+pub(crate) fn outlined(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32) -> egui::Rect {
     let shadow = Color32::from_black_alpha(((color.a() as f32) * 0.8) as u8);
     let soft = Color32::from_black_alpha(((color.a() as f32) * 0.35) as u8);
     for (dx, dy) in [(0.0, 2.0), (1.5, 1.5), (-1.5, 1.5)] {
@@ -107,6 +110,10 @@ pub fn draw(ui: &mut egui::Ui, st: &mut UiState, f: &FrameInfo, prefs: &mut Pref
     }
     let hud = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, Id::new("hud")));
 
+    if let Some(o) = &f.sky {
+        constellations::draw(&hud, o);
+    }
+
     // Marcador da estrela selecionada.
     if let Some((p, name)) = &f.marker {
         hud.circle_stroke(*p, 10.0, Stroke::new(1.5, Color32::from_black_alpha(160)));
@@ -121,27 +128,43 @@ pub fn draw(ui: &mut egui::Ui, st: &mut UiState, f: &FrameInfo, prefs: &mut Pref
         outlined(&hud, Pos2::new(12.0, f.screen_pts.y - 10.0), Align2::LEFT_BOTTOM, "F1 ajuda  ·  Esc configurações", FontId::proportional(13.0), col);
     }
 
-    // Canto superior esquerdo: quais estrelas aparecem.
-    egui::Area::new(Id::new("filtro")).anchor(Align2::LEFT_TOP, [10.0, 10.0]).order(egui::Order::Middle).show(&ctx, |ui| {
+    // Canto superior esquerdo: quais estrelas aparecem e as constelações.
+    let filter_rect = egui::Area::new(Id::new("filtro")).anchor(Align2::LEFT_TOP, [10.0, 10.0]).order(egui::Order::Middle).show(&ctx, |ui| {
         panel_frame().show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+            egui::Grid::new("filtro_grade").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 ui.label(RichText::new("Estrelas").color(DIM)).on_hover_text("Quais estrelas são desenhadas (tecla N alterna).");
-                ui.add_space(6.0);
-                for (opt, tip) in [
-                    (StarFilter::All, "Galáxia completa: catálogo HYG perto do Sol e estrelas procedurais no resto."),
-                    (StarFilter::Catalog, "Só as estrelas reais do catálogo HYG (~120 mil)."),
-                    (StarFilter::Designated, "Só estrelas com designação Bayer/Flamsteed (α CMa, 61 Cyg…) ou nome próprio."),
-                    (StarFilter::Named, "Só estrelas com nome próprio (Sirius, Vega…)."),
-                ] {
-                    let r = ui.selectable_label(f.filter == opt, opt.label()).on_hover_text(tip);
-                    if r.clicked() && f.filter != opt {
-                        actions.push(UiAction::SetFilter(opt));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (opt, tip) in [
+                        (StarFilter::All, "Galáxia completa: catálogo HYG perto do Sol e estrelas procedurais no resto."),
+                        (StarFilter::Catalog, "Só as estrelas reais do catálogo HYG (~120 mil)."),
+                        (StarFilter::Designated, "Só estrelas com designação Bayer/Flamsteed (α CMa, 61 Cyg…) ou nome próprio."),
+                        (StarFilter::Named, "Só estrelas com nome próprio (Sirius, Vega…)."),
+                    ] {
+                        let r = ui.selectable_label(f.filter == opt, opt.label()).on_hover_text(tip);
+                        if r.clicked() && f.filter != opt {
+                            actions.push(UiAction::SetFilter(opt));
+                        }
                     }
-                }
+                });
+                ui.end_row();
+                ui.label(RichText::new("Constelações").color(DIM))
+                    .on_hover_text("As 88 constelações da IAU. Passe o mouse no céu para destacar uma.");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.toggle_value(&mut prefs.const_figures, "Figuras")
+                        .on_hover_text("Linhas entre as estrelas de cada constelação (tecla L). Ligam as posições reais: longe do Sol a figura se deforma.");
+                    ui.toggle_value(&mut prefs.const_bounds, "Limites")
+                        .on_hover_text("Fronteiras oficiais (IAU) da região de cada constelação no céu visto da Terra (tecla K).");
+                    ui.add_enabled_ui(prefs.const_figures || prefs.const_bounds, |ui| {
+                        ui.toggle_value(&mut prefs.const_names, "Nomes").on_hover_text("Nome de cada constelação.");
+                    });
+                });
+                ui.end_row();
             });
         });
     });
+    let filter_bottom = filter_rect.response.rect.bottom();
 
     // Canto superior direito: desempenho.
     st.perf_bottom = 0.0;
@@ -171,7 +194,7 @@ pub fn draw(ui: &mut egui::Ui, st: &mut UiState, f: &FrameInfo, prefs: &mut Pref
     }
 
     if st.debug {
-        egui::Area::new(Id::new("tecnico")).anchor(Align2::LEFT_TOP, [10.0, 52.0]).order(egui::Order::Middle).interactable(false).show(&ctx, |ui| {
+        egui::Area::new(Id::new("tecnico")).anchor(Align2::LEFT_TOP, [10.0, filter_bottom + 8.0]).order(egui::Order::Middle).interactable(false).show(&ctx, |ui| {
             panel_frame().show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.label(RichText::new("Técnico (F3)").color(DIM).small());
@@ -298,6 +321,7 @@ const HELP: &[(&str, &str)] = &[
     ("P / U", "poeira / luz não resolvida"),
     ("I", "instrumento: Hubble ⇄ olho"),
     ("N", "quais estrelas aparecem"),
+    ("L / K", "constelações: figuras / limites (regiões)"),
     ("Esc", "configurações"),
     ("F1 / F2 / F3", "esta ajuda / esconder a interface / painel técnico"),
     ("F11 / F12", "tela cheia / foto em screenshots/"),
