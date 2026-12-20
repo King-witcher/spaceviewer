@@ -1,0 +1,73 @@
+#version 460
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Medidor de luminância para a exposição automática (Renderer::stats().meter, LumMeter): histograma
+// de log2(Y) do alvo HDR (linear, depois da exposição e antes do recorte; 1 = branco), Y = luminância
+// Rec.709, com peso central. Uma amostra a cada `step` px em x e em y (o pixel do meio de cada bloco
+// step×step); cada amostra soma round(16·w) ao seu bin, w = 1 + 3·exp(−r²/(2·0.25²)), r = distância
+// ao centro da tela / meia-diagonal. Bin k cobre [lo + k·Δ, lo + (k + 1)·Δ), Δ = (hi − lo)/64;
+// abaixo de lo (inclusive Y ≤ 0) vai ao bin 0, acima de hi ao 63.
+// Custo: cada invocação lê SAMPLES×SAMPLES amostras (poucos grupos, poucas somas no buffer, que é
+// memória do host); a soma no histograma do grupo junta o subgrupo quando todas as invocações caem
+// no mesmo bin (o caso comum: céu escuro), em vez de 32 atômicas no mesmo endereço.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const int SAMPLES = 4;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr;
+layout(set = 1, binding = 0) buffer Hist {
+    uint bins[64];
+};
+layout(push_constant) uniform Push {
+    float lo;
+    float hi;
+    uint step;
+} pc;
+
+shared uint s_bins[64];
+
+void add(int b, uint w) {
+    if (subgroupAllEqual(b)) {
+        uint s = subgroupAdd(w);
+        if (subgroupElect()) {
+            atomicAdd(s_bins[b], s);
+        }
+    } else {
+        atomicAdd(s_bins[b], w);
+    }
+}
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    if (li < 64u) {
+        s_bins[li] = 0u;
+    }
+    barrier();
+    ivec2 size = textureSize(u_hdr, 0);
+    float half_diag = 0.5 * length(vec2(size));
+    int st = int(pc.step);
+    // Amostras intercaladas: a do índice (i, j) do bloco fica em gl_GlobalInvocationID + (i, j)·(grade
+    // do dispatch), então vizinhas no subgrupo continuam vizinhas na tela.
+    ivec2 grid = ivec2(gl_NumWorkGroups.xy * gl_WorkGroupSize.xy);
+    for (int j = 0; j < SAMPLES; j++) {
+        for (int i = 0; i < SAMPLES; i++) {
+            ivec2 p = (ivec2(gl_GlobalInvocationID.xy) + ivec2(i, j) * grid) * st + st / 2;
+            bool ok = all(lessThan(p, size));
+            int b = 0;
+            uint w = 0u;
+            if (ok) {
+                vec3 c = texelFetch(u_hdr, p, 0).rgb;
+                float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                float l = y > 0.0 ? min(log2(y), pc.hi + 1.0) : pc.lo - 1.0;
+                b = clamp(int(floor((l - pc.lo) * (64.0 / (pc.hi - pc.lo)))), 0, 63);
+                vec2 q = (vec2(p) + 0.5 - 0.5 * vec2(size)) / half_diag;
+                w = uint(16.0 * (1.0 + 3.0 * exp(-dot(q, q) * 8.0)) + 0.5);
+            }
+            add(b, w);
+        }
+    }
+    barrier();
+    if (li < 64u && s_bins[li] != 0u) {
+        atomicAdd(bins[li], s_bins[li]);
+    }
+}

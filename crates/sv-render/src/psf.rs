@@ -5,45 +5,70 @@
 //! Pupila (unidades de raio R = D/2): abertura circular, obstrução central ε = 0.33, 4 hastes da
 //! aranha (largura w = 1% de D) a `psf_spike_angle_deg` e 90° depois, 3 sapatas do primário
 //! (círculos de raio 0.065 a 0.892 R, a 120°; valores aproximados do modelo TinyTim do HST).
-//! Para cada λ de 380 a 720 nm (passo 20) a PSF monocromática é |FFT(pupila)|² numa grade de 1024²
-//! com passo FIXO em λ_ref/D (λ_ref = 550 nm): o diâmetro da pupila em amostras vale
-//! N·s·λ_ref/λ, então a mesma grade angular serve para todo λ e a PSF escala com λ (anéis e picos
-//! coloridos e suaves depois da soma). Peso do canal c em λ: max(0, rgb_c(x̄ȳz̄(λ))) × Planck(λ,
-//! 5772 K): a resposta sRGB do canal a um espectro solar (os lóbulos negativos das funções de
-//! casamento sRGB não são fisicamente uma resposta e são cortados). A temperatura da estrela muda
-//! pouco o peso DENTRO de cada canal, então uma PSF por canal serve para todas as cores.
+//! Peso do canal c em λ (380–720 nm, passo 5): max(0, rgb_c(x̄ȳz̄(λ))) × Planck(λ, 5772 K), a resposta
+//! sRGB do canal a um espectro solar (os lóbulos negativos das funções de casamento sRGB não são
+//! uma resposta física e são cortados). A temperatura da estrela muda pouco o peso DENTRO de cada
+//! canal, então uma PSF por canal serve para todas as cores.
+//!
+//! Decomposição de Babinet: campo = FFT(pupila sem hastes) − FFT(hastes). O primeiro termo dá o
+//! núcleo de Airy, os anéis e as feições das sapatas; o segundo, os picos. A interferência entre os
+//! dois só existe onde ambos são fortes (o núcleo) e lá apenas tira a energia das hastes; então
+//! textura = PSF sem hastes × (1 − f_s) e picos = f_s (f_s = área das hastes / área da pupila ≈ 2%;
+//! o pico do núcleo sai exato em 1ª ordem). Os picos são analíticos em todo r ≥ 0 (não há faixa de
+//! textura com o começo deles): o perfil é separável no referencial do braço,
+//! - AO LONGO (r, px): por λ, sinc²(π r w/λ) da largura da haste (franjas com período P_λ = λ/w, ~100
+//!   λ/D); a soma no canal com k = 1/λ de média k̄_c e desvio relativo σ_c (gaussiana) dá
+//!   S_c(x) = [1 − cos(2πx)·exp(−2π²σ_c²x²)]/(2π²x²), x = r/P_c, P_c = 1/(w k̄_c): CONTAS coloridas
+//!   ao longo do pico (nulos em r = k·P_c, ~137 px no verde) que se apagam com r (a fase k·r se
+//!   espalha no passabanda); a envoltória é 1/(π²x²), como a de sinc²;
+//! - TRANSVERSAL (q, px): por λ, |sinc(πq/ld) − ε sinc(πεq/ld)|² (as duas metades
+//!   colineares da haste separadas pela obstrução), média no canal, convoluída com o pixel e com o
+//!   borrão do detector (gaussiana σ_d: difusão de carga do CCD + jitter, ~0.4 px como no WFC3).
+//!   O lóbulo lateral em ~1.5 λ/D (a "fenda dupla" das duas metades) tem ~40% do pico e, como
+//!   escala com λ, desenhava linhas paralelas coloridas ao longo do pico, que as imagens reais do
+//!   HST não mostram (drizzle, jitter e a pupila real o borram); fica a envoltória monótona do
+//!   perfil (núcleo ~1.5–2 px a meia altura, flanco liso, borda externa mais vermelha).
 //!
 //! O que sai (frações da energia do canal, somam 1):
-//! - textura 2D (disco ρ < R_t): a PSF de difração convoluída com o pixel (caixa de 1 px; a soma
-//!   sobre os centros de pixel de qualquer posição sub-pixel é a integral) e amostrada a 1/4 px;
-//!   inclui o núcleo de Airy, os anéis, o começo dos picos e as feições das sapatas;
-//! - fora de R_t, por canal:
-//!   - picos (4 braços): densidade linear D_c/(1 + (r/r1_c)²) por px de comprimento; é a envoltória
-//!     de sinc²(π w u) da difração de Babinet por uma haste (constante até r1 = λ/(π w), depois
-//!     1/r²; a integral de 0 a ∞ é a mesma de sinc²), com D_c = 2 L w²/A_p por λ/D (L = R(1 − ε),
-//!     A_p = área da pupila). Total nos 4 braços ≈ área das hastes / área da pupila ≈ 1.9%;
-//!   - asas radiais de difração B_c ρ⁻³ (envoltória de Airy) com a energia que sobra fora de R_t;
+//! - textura 2D (disco ρ < R_t): PSF sem hastes ⊗ pixel (caixa de 1 px) ⊗ detector, amostrada a 1/4
+//!   px (a soma sobre os centros de pixel de qualquer posição sub-pixel é a integral);
+//! - picos: 4 braços com D_c·S_c(r/P_c) por px de comprimento, perfil transversal tabelado;
+//! - asas radiais de difração B_c ρ⁻³ fora de R_t (envoltória de Airy), CONTÍNUAS com a média
+//!   azimutal da textura na borda (sem degrau visível em R_t); a diferença entre a energia que sobra
+//!   fora de R_t e a das asas vai para o halo (é ~0.1% da energia, ver `build`);
 //! - halo de espalhamento (micro-rugosidade do espelho), em todo raio: fração f_h,c =
 //!   f_h·(550/λ_c)² (espalhamento ∝ λ⁻²), perfil N_h (1 + (ρ/ρ_h)²)^(−α/2), α = 2.5, ρ_h = 2 λ/D.
 //!   Com f_h = 0.06 a fração fora de 20 λ/D (~1″ no HST) é ~2%, da ordem do que sobra das curvas de
 //!   energia circunscrita publicadas do WFC3/UVIS depois da difração (calibração aproximada).
 use std::f32::consts::PI;
 
-/// Entradas das tabelas radiais (envoltória e energia circunscrita da textura).
+/// Entradas de cada tabela (radiais da textura, ao longo e transversal dos picos).
 pub(crate) const PSF_TAB: usize = 64;
+/// Nº de tabelas no UBO (ver `build`).
+pub(crate) const PSF_TABLES: usize = 6;
+/// Alcance (px) da tabela fina de energia circunscrita (núcleo; máscara dos discos resolvidos).
+const EE_FINE_R: f32 = 16.0;
+/// Meia-largura máxima (px) do perfil transversal dos picos.
+const PROF_Q: f32 = 8.0;
+/// Alcance (em períodos P_c) da tabela da integral ao longo dos picos; além dela, só a cauda
+/// 1/(2π²x²) (exp(−2π²σ²x²) < 1% em x = 8).
+const ALONG_X: f32 = 8.0;
+const LAMBDA_STEP: f32 = 5.0;
 const N: usize = 1024;
 /// Passo da grade angular em λ_ref/D.
 const STEP_LD: f32 = 0.2;
 const LAMBDA_REF: f32 = 550.0;
 const EPS: f32 = 0.33;
 const VANE_W: f32 = 0.01;
+const PAD_R: f32 = 0.065;
+const PAD_AT: f32 = 0.892;
 const HALO_ALPHA: f32 = 2.5;
 const HALO_RHO_LD: f32 = 2.0;
+/// Borrão do detector (px, σ da gaussiana): difusão de carga + jitter de apontamento.
+const DETECTOR_SIGMA_PX: f64 = 0.4;
 /// Passo da textura em px e alcance máximo dela.
 const TEXEL_PX: f32 = 0.25;
 const R_TEX_MAX: f32 = 64.0;
-/// Meia-largura (px) das faixas dos picos dentro da textura.
-pub(crate) const STRIP_HW: f32 = 2.5;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct PsfParams {
@@ -62,16 +87,19 @@ pub(crate) struct Psf {
     pub r_tex: f32,
     /// λ_ref/D em px.
     pub lambda_d_px: f32,
-    /// Tabelas radiais da textura (ver `build`): envoltória fora das faixas dos picos, energia no
-    /// disco, envoltória e energia nas faixas, PSF_TAB entradas cada.
-    pub tab: [[f32; 4]; 4 * PSF_TAB],
+    /// Tabelas (ver `build`), PSF_TAB entradas cada.
+    pub tab: [[f32; 4]; PSF_TABLES * PSF_TAB],
     pub rad_b: [f32; 3],
+    /// D_c: densidade de um braço em r = 0 (fração por px de comprimento, ÷ S_c(0)).
     pub spike_d: [f32; 3],
-    pub spike_r1: [f32; 3],
+    /// P_c: período das contas ao longo dos picos (px).
+    pub spike_p: [f32; 3],
+    /// σ_c²: variância relativa do número de onda no canal.
+    pub spike_s2: [f32; 3],
     /// f_h,c · N_h (valor por px² no centro do halo).
     pub halo_n: [f32; 3],
     pub halo_rho: f32,
-    /// Soma total (textura + fora de R_t + halo) por canal: deve dar 1.
+    /// Soma total (textura + picos + asas + halo) por canal: deve dar 1.
     pub norm: [f32; 3],
 }
 
@@ -112,13 +140,32 @@ fn planck(l_nm: f64, t: f64) -> f64 {
     1.0 / (l_nm.powi(5) * (1.438_777e7 / (l_nm * t)).exp_m1())
 }
 
-/// Transmissão (0..1, supersample 4×4) da pupila na amostra (i, j) com diâmetro `dp` amostras.
+/// erf (Abramowitz–Stegun 7.1.26, erro < 1.5e-7).
+fn erf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - t * (0.254_829_592 + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429)))) * (-x * x).exp();
+    y.copysign(x)
+}
+
+/// ∫ Φ(t/σ) dt (rampa ⊗ gaussiana): x·Φ(x/σ) + σ·φ(x/σ).
+fn ramp(x: f64, s: f64) -> f64 {
+    x * 0.5 * (1.0 + erf(x / (s * std::f64::consts::SQRT_2))) + s * (-0.5 * x * x / (s * s)).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// Fração de uma célula [lo, hi] (energia uniforme) que cai no pixel de centro x, com o borrão
+/// do detector: (caixa de 1 px ⊗ gaussiana σ_d) integrada na célula, ÷ largura da célula.
+fn cell_weight(x: f64, lo: f64, hi: f64) -> f64 {
+    let s = DETECTOR_SIGMA_PX;
+    (ramp(x + 0.5 - lo, s) - ramp(x + 0.5 - hi, s) - ramp(x - 0.5 - lo, s) + ramp(x - 0.5 - hi, s)) / (hi - lo)
+}
+
+/// Transmissão (0..1, supersample 4×4) da pupila SEM as hastes na amostra (i, j) com diâmetro `dp`.
 fn pupil(i: usize, j: usize, dp: f32, ca: f32, sa: f32) -> f32 {
     let c = N as f32 / 2.0;
     let mut acc = 0u32;
     let pads: [(f32, f32); 3] = std::array::from_fn(|k| {
         let a = (90.0 + 120.0 * k as f32).to_radians();
-        (0.892 * a.cos(), 0.892 * a.sin())
+        (PAD_AT * a.cos(), PAD_AT * a.sin())
     });
     for sy in 0..4 {
         for sx in 0..4 {
@@ -128,13 +175,9 @@ fn pupil(i: usize, j: usize, dp: f32, ca: f32, sa: f32) -> f32 {
             if r2 > 1.0 || r2 < EPS * EPS {
                 continue;
             }
-            // Hastes nos eixos girados pelo ângulo (os picos saem nessas mesmas direções).
+            // Sapatas, no referencial da pupila girada (o mesmo das hastes).
             let (u, v) = (x * ca + y * sa, -x * sa + y * ca);
-            if u.abs() < VANE_W || v.abs() < VANE_W {
-                continue;
-            }
-            // Sapatas, no referencial da pupila girada.
-            if pads.iter().any(|&(px, py)| (u - px).powi(2) + (v - py).powi(2) < 0.065 * 0.065) {
+            if pads.iter().any(|&(px, py)| (u - px).powi(2) + (v - py).powi(2) < PAD_R * PAD_R) {
                 continue;
             }
             acc += 1;
@@ -143,10 +186,17 @@ fn pupil(i: usize, j: usize, dp: f32, ca: f32, sa: f32) -> f32 {
     acc as f32 / 16.0
 }
 
-/// PSF de difração por canal na grade angular (passo STEP_LD λ_ref/D, centro em N/2), soma 1.
-fn diffraction(angle_deg: f32) -> (Vec<[f32; 3]>, [f32; 3]) {
-    let lambdas: Vec<f32> = (0..18).map(|k| 380.0 + 20.0 * k as f32).collect();
-    // Pesos por canal: resposta sRGB × Planck 5772 K.
+/// Espectro dos canais: λ (nm), pesos por canal (somam 1), λ efetivo e (1/k̄, σ_k/k̄) do número de onda.
+struct Spectrum {
+    lambdas: Vec<f32>,
+    w: Vec<[f32; 3]>,
+    lam_eff: [f32; 3],
+    lam_k: [f32; 3],
+    sigma_k: [f32; 3],
+}
+
+fn spectrum() -> Spectrum {
+    let lambdas: Vec<f32> = (0..=((720.0 - 380.0) / LAMBDA_STEP) as usize).map(|k| 380.0 + LAMBDA_STEP * k as f32).collect();
     let mut w: Vec<[f32; 3]> = lambdas
         .iter()
         .map(|&l| {
@@ -155,14 +205,29 @@ fn diffraction(angle_deg: f32) -> (Vec<[f32; 3]>, [f32; 3]) {
             [(rgb[0].max(0.0) * p) as f32, (rgb[1].max(0.0) * p) as f32, (rgb[2].max(0.0) * p) as f32]
         })
         .collect();
-    let mut lam_eff = [0f32; 3];
+    let (mut lam_eff, mut lam_k, mut sigma_k) = ([0f32; 3], [0f32; 3], [0f32; 3]);
     for c in 0..3 {
         let s: f32 = w.iter().map(|x| x[c]).sum();
-        for (k, x) in w.iter_mut().enumerate() {
+        let (mut k1, mut k2) = (0f64, 0f64);
+        for (i, x) in w.iter_mut().enumerate() {
             x[c] /= s;
-            lam_eff[c] += x[c] * lambdas[k];
+            lam_eff[c] += x[c] * lambdas[i];
+            let k = 1.0 / lambdas[i] as f64;
+            k1 += x[c] as f64 * k;
+            k2 += x[c] as f64 * k * k;
         }
+        lam_k[c] = (1.0 / k1) as f32;
+        sigma_k[c] = ((k2 - k1 * k1).max(0.0).sqrt() / k1) as f32;
     }
+    Spectrum { lambdas, w, lam_eff, lam_k, sigma_k }
+}
+
+/// PSF de difração (pupila sem hastes) por canal na grade angular (passo STEP_LD λ_ref/D, centro
+/// em N/2), soma 1. Para cada λ a PSF monocromática é |FFT(pupila)|² numa grade de 1024² com passo
+/// FIXO em λ_ref/D: o diâmetro da pupila em amostras vale N·s·λ_ref/λ, então a mesma grade angular
+/// serve para todo λ e a PSF escala com λ (anéis coloridos e suaves depois da soma).
+fn diffraction(angle_deg: f32, sp: &Spectrum) -> Vec<[f32; 3]> {
+    let lambdas = &sp.lambdas;
     let tw: Vec<C32> = (0..N / 2)
         .map(|k| {
             let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
@@ -177,7 +242,7 @@ fn diffraction(angle_deg: f32) -> (Vec<[f32; 3]>, [f32; 3]) {
         let hs: Vec<_> = chunks
             .iter()
             .map(|ks| {
-                let (tw, w, lambdas) = (&tw, &w, &lambdas);
+                let (tw, w) = (&tw, &sp.w);
                 sc.spawn(move || {
                     let mut acc = vec![[0f32; 3]; N * N];
                     let mut a = vec![C32 { re: 0.0, im: 0.0 }; N * N];
@@ -229,10 +294,10 @@ fn diffraction(angle_deg: f32) -> (Vec<[f32; 3]>, [f32; 3]) {
             }
         }
     }
-    (out, lam_eff)
+    out
 }
 
-/// FWHM (em λ_ref/D) do canal G, num corte entre os picos (ângulo + 22.5°).
+/// FWHM (em λ_ref/D) do canal G, num corte entre as sapatas (ângulo + 22.5°).
 fn fwhm_ld(g: &[[f32; 3]], angle_deg: f32) -> f32 {
     let c = (N / 2) as f32;
     let (s, co) = (angle_deg + 22.5).to_radians().sin_cos();
@@ -251,32 +316,99 @@ fn fwhm_ld(g: &[[f32; 3]], angle_deg: f32) -> f32 {
     2.0 * r
 }
 
+/// Perfil ao longo dos picos, média espectral de sinc² (ver o cabeçalho): S(x) com s2 = σ².
+pub(crate) fn along(x: f64, s2: f64) -> f64 {
+    let pi2 = std::f64::consts::PI * std::f64::consts::PI;
+    if x < 0.02 {
+        return (1.0 + s2) - pi2 * x * x * (1.0 / 3.0 + 2.0 * s2 + s2 * s2);
+    }
+    (1.0 - (2.0 * std::f64::consts::PI * x).cos() * (-2.0 * pi2 * s2 * x * x).exp()) / (2.0 * pi2 * x * x)
+}
+
+/// Perfil TRANSVERSAL dos picos por canal (por px; ∫ de −PROF_Q a PROF_Q = 1) nos pontos
+/// q_k = k·PROF_Q/(PSF_TAB − 1): média espectral de |sinc(πq/ld) − ε sinc(πεq/ld)|² (normalizada
+/// por λ: cada λ leva a mesma fração da energia), ⊗ pixel ⊗ detector, envoltória monótona.
+fn cross_profile(sp: &Spectrum, ld_px: f32) -> [[f64; 3]; PSF_TAB] {
+    let h = 0.01f64;
+    let qmax = PROF_Q as f64 + 4.0;
+    let m = (qmax / h) as i64;
+    let mono = |q: f64, ld: f64| -> f64 {
+        let a = std::f64::consts::PI * q / ld;
+        let s = |x: f64| if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+        let f = s(a) - EPS as f64 * s(EPS as f64 * a);
+        f * f / ld // ∫ f²(q/ld) dq ∝ ld
+    };
+    let mut raw = vec![[0f64; 3]; (2 * m + 1) as usize];
+    for (i, r) in raw.iter_mut().enumerate() {
+        let q = (i as i64 - m) as f64 * h;
+        for (k, &l) in sp.lambdas.iter().enumerate() {
+            let v = mono(q, (ld_px * l / LAMBDA_REF) as f64);
+            for c in 0..3 {
+                r[c] += sp.w[k][c] as f64 * v;
+            }
+        }
+    }
+    // Núcleo pixel ⊗ detector em passos de h (pesos de célula, somam 1).
+    let kr = ((0.5 + 5.0 * DETECTOR_SIGMA_PX) / h) as i64;
+    let ker: Vec<f64> = (-kr..=kr).map(|t| cell_weight(t as f64 * h, -0.5 * h, 0.5 * h) * h).collect();
+    let dq = PROF_Q as f64 / (PSF_TAB - 1) as f64;
+    let mut out = [[0f64; 3]; PSF_TAB];
+    for (k, o) in out.iter_mut().enumerate() {
+        let i0 = (k as f64 * dq / h).round() as i64 + m;
+        for (t, &kw) in ker.iter().enumerate() {
+            let i = i0 + t as i64 - kr;
+            if i >= 0 && (i as usize) < raw.len() {
+                for c in 0..3 {
+                    o[c] += kw * raw[i as usize][c];
+                }
+            }
+        }
+    }
+    // Envoltória monótona (máximo para |q'| ≥ q): o lóbulo lateral da haste partida pela
+    // obstrução (~1.5 λ/D, ~40% do pico) vira um flanco liso em vez de linhas paralelas coloridas
+    // (ver o cabeçalho); a normalização vem depois, em `build`.
+    for k in (0..PSF_TAB - 1).rev() {
+        for c in 0..3 {
+            out[k][c] = out[k][c].max(out[k + 1][c]);
+        }
+    }
+    out
+}
+
 impl Psf {
     pub fn build(p: PsfParams) -> Psf {
         // Ângulo da tuning: anti-horário na tela (y para cima); a grade e os shaders usam pixels
         // com y para baixo, onde ele vira horário.
         let ang = -p.angle_deg;
-        let (grid, lam_eff) = diffraction(ang);
+        let sp = spectrum();
+        let grid = diffraction(ang, &sp);
         let ld_px = p.fwhm_px.max(0.3) / fwhm_ld(&grid, ang);
         let g = STEP_LD * ld_px; // passo da grade em px
         let r_tex = R_TEX_MAX.min(0.9 * (N / 2) as f32 * g - 2.0).max(4.0);
         let half = (r_tex / TEXEL_PX).ceil() as usize;
         let n = 2 * half + 1;
-        let fh: [f32; 3] = std::array::from_fn(|c| (p.halo_fraction * (LAMBDA_REF / lam_eff[c]).powi(2)).clamp(0.0, 0.5));
+        let fh: [f32; 3] = std::array::from_fn(|c| (p.halo_fraction * (LAMBDA_REF / sp.lam_eff[c]).powi(2)).clamp(0.0, 0.5));
+        // Fração nos picos: área das hastes / área da pupila (R = 1; a sapata a 90° fica sobre uma
+        // haste e a sobreposição é descontada).
+        let a_open = PI * (1.0 - EPS * EPS) - 3.0 * PI * PAD_R * PAD_R;
+        let a_vane = 8.0 * VANE_W * (1.0 - EPS) - 2.0 * VANE_W * 2.0 * PAD_R;
+        let f_s = a_vane / (a_open - a_vane);
+        let scale: [f32; 3] = std::array::from_fn(|c| (1.0 - f_s) * (1.0 - fh[c]));
 
-        // Pesos separáveis da caixa de 1 px sobre as células da grade, para cada texel.
+        // Pesos separáveis (pixel ⊗ detector) sobre as células da grade, para cada texel.
         let cg = (N / 2) as f32;
+        let reach = 0.5 + 5.0 * DETECTOR_SIGMA_PX as f32;
         let weights: Vec<Vec<(usize, f32)>> = (0..n)
             .map(|k| {
                 let x = (k as f32 - half as f32) * TEXEL_PX;
-                let (a, b) = (x - 0.5, x + 0.5);
+                let (a, b) = (x - reach, x + reach);
                 let i0 = ((a / g + cg - 0.5).floor().max(0.0)) as usize;
                 let i1 = ((b / g + cg + 0.5).ceil() as usize).min(N - 1);
                 (i0..=i1)
                     .filter_map(|i| {
                         let (lo, hi) = ((i as f32 - cg - 0.5) * g, (i as f32 - cg + 0.5) * g);
-                        let ov = (hi.min(b) - lo.max(a)).max(0.0) / g;
-                        (ov > 0.0).then_some((i, ov))
+                        let w = cell_weight(x as f64, lo as f64, hi as f64) as f32;
+                        (w > 0.0).then_some((i, w))
                     })
                     .collect()
             })
@@ -307,25 +439,21 @@ impl Psf {
                         s[c] += w * v[c];
                     }
                 }
-                tex[ky * n + kx] = [s[0] * (1.0 - fh[0]), s[1] * (1.0 - fh[1]), s[2] * (1.0 - fh[2]), 0.0];
+                tex[ky * n + kx] = [s[0] * scale[0], s[1] * scale[1], s[2] * scale[2], 0.0];
             }
         }
 
-        // Tabelas radiais (os texels fora do disco R_t ficam zerados). Os 4 braços dos picos ficam em
-        // FAIXAS de meia-largura STRIP_HW em volta dos eixos (coordenada "ao longo" a ≥ 0); a parte 0
-        // (disco) só precisa ir até onde o resto (fora das faixas) fica visível, e cada braço desenha
-        // a sua faixa como um retângulo fino. Tabelas, em ρ_k = k·R_t/(PSF_TAB − 1):
-        //   0: envoltória fora das faixas (máximo para ρ ≥ ρ_k);
+        // Tabelas radiais da textura (texels fora do disco R_t zerados), em ρ_k = k·R_t/(PSF_TAB − 1):
+        //   0: envoltória (máximo para ρ ≥ ρ_k);
         //   1: energia no disco ρ ≤ ρ_k (integral da textura, texel² em px²);
-        //   2: envoltória nas faixas (máximo para a ≥ ρ_k);
-        //   3: energia nas faixas (4 braços) com a ≥ ρ_k.
+        //   5: energia no disco ρ ≤ k·EE_FINE_R/(PSF_TAB − 1) (fina, para o núcleo).
+        // Média azimutal na borda (ρ ∈ [0.85, 1)·R_t, ponderada por ρ³) para as asas contínuas.
         let dr = r_tex / (PSF_TAB - 1) as f32;
-        let (sa, ca) = ang.to_radians().sin_cos();
-        let dirs = [(ca, sa), (-sa, ca), (-ca, -sa), (sa, -ca)];
-        let mut max_ns = [[0f32; 3]; PSF_TAB];
-        let mut max_sp = [[0f32; 3]; PSF_TAB];
+        let dr_f = EE_FINE_R / (PSF_TAB - 1) as f32;
+        let mut max_r = [[0f32; 3]; PSF_TAB];
         let mut sum_disc = [[0f64; 3]; PSF_TAB];
-        let mut sum_sp = [[0f64; 3]; PSF_TAB];
+        let mut sum_fine = [[0f64; 3]; PSF_TAB];
+        let (mut edge, mut edge_n) = ([0f64; 3], 0u32);
         for ky in 0..n {
             for kx in 0..n {
                 let (x, y) = ((kx as f32 - half as f32) * TEXEL_PX, (ky as f32 - half as f32) * TEXEL_PX);
@@ -335,87 +463,154 @@ impl Psf {
                     *t = [0.0; 4];
                     continue;
                 }
-                let strip = dirs.iter().map(|&(ux, uy)| (x * ux + y * uy, (-x * uy + y * ux).abs())).find(|&(a, q)| a >= 0.0 && q < STRIP_HW);
                 let b = ((rho / dr).ceil() as usize).min(PSF_TAB - 1);
+                let k = ((rho / dr) as usize).min(PSF_TAB - 1);
+                let edge_ring = rho >= 0.85 * r_tex;
+                if edge_ring {
+                    edge_n += 1;
+                }
                 for c in 0..3 {
                     sum_disc[b][c] += (t[c] * TEXEL_PX * TEXEL_PX) as f64;
-                }
-                match strip {
-                    Some((a, _)) => {
-                        let k = ((a / dr) as usize).min(PSF_TAB - 1);
-                        for c in 0..3 {
-                            max_sp[k][c] = max_sp[k][c].max(t[c]);
-                            sum_sp[k][c] += (t[c] * TEXEL_PX * TEXEL_PX) as f64;
-                        }
+                    if rho <= EE_FINE_R {
+                        sum_fine[((rho / dr_f).ceil() as usize).min(PSF_TAB - 1)][c] += (t[c] * TEXEL_PX * TEXEL_PX) as f64;
                     }
-                    None => {
-                        let k = ((rho / dr) as usize).min(PSF_TAB - 1);
-                        for c in 0..3 {
-                            max_ns[k][c] = max_ns[k][c].max(t[c]);
-                        }
+                    max_r[k][c] = max_r[k][c].max(t[c]);
+                    if edge_ring {
+                        edge[c] += (t[c] * rho * rho * rho) as f64;
                     }
                 }
             }
         }
-        let mut tab = [[0f32; 4]; 4 * PSF_TAB];
-        let (mut run_ns, mut run_sp, mut cum_sp) = ([0f32; 3], [0f32; 3], [0f64; 3]);
+        let mut tab = [[0f32; 4]; PSF_TABLES * PSF_TAB];
+        let mut run = [0f32; 3];
         for k in (0..PSF_TAB).rev() {
             for c in 0..3 {
-                run_ns[c] = run_ns[c].max(max_ns[k][c]);
-                run_sp[c] = run_sp[c].max(max_sp[k][c]);
-                cum_sp[c] += sum_sp[k][c];
-                tab[k][c] = run_ns[c];
-                tab[2 * PSF_TAB + k][c] = run_sp[c];
-                tab[3 * PSF_TAB + k][c] = cum_sp[c] as f32;
+                run[c] = run[c].max(max_r[k][c]);
+                tab[k][c] = run[c];
             }
         }
-        let mut cum = [0f64; 3];
+        let (mut cum, mut cum_f) = ([0f64; 3], [0f64; 3]);
         for k in 0..PSF_TAB {
             for c in 0..3 {
                 cum[c] += sum_disc[k][c];
                 tab[PSF_TAB + k][c] = cum[c] as f32;
+                cum_f[c] += sum_fine[k][c];
+                tab[5 * PSF_TAB + k][c] = cum_f[c] as f32;
             }
         }
         let ee_total: [f32; 3] = std::array::from_fn(|c| tab[2 * PSF_TAB - 1][c]);
 
-        // Fora de R_t: picos (Babinet) + asas radiais com o resto da difração.
-        let a_p = PI * (1.0 - EPS * EPS) - 4.0 * 2.0 * VANE_W * (1.0 - EPS) - 3.0 * PI * 0.065 * 0.065; // R = 1
-        let l_vane = 1.0 - EPS;
-        // Em unidades de D: L = (1 − ε)/2, w = VANE_W (a meia-largura em R vale a largura em D),
-        // A_p/4. Densidade por λ/D por braço: 2 L w²/A_p.
-        let d_ld = 2.0 * (l_vane / 2.0) * VANE_W * VANE_W / (a_p / 4.0);
+        // Picos ao longo: tabela 2 = energia de UM braço em [0, x_k·P_c], x_k = k·ALONG_X/(PSF_TAB − 1)
+        // (fração do canal); a densidade é D_c·S_c(r/P_c), com D_c tal que o braço inteiro leve
+        // f_s(1 − f_h,c)/4.
         let mut spike_d = [0f32; 3];
-        let mut spike_r1 = [0f32; 3];
+        let mut spike_p = [0f32; 3];
+        let mut spike_s2 = [0f32; 3];
+        let pi2 = (PI * PI) as f64;
+        for c in 0..3 {
+            let s2 = (sp.sigma_k[c] as f64).powi(2);
+            let pc = ld_px * sp.lam_k[c] / LAMBDA_REF / VANE_W;
+            // Integral de S por Simpson em cada intervalo da tabela.
+            let dx = ALONG_X as f64 / (PSF_TAB - 1) as f64;
+            let mut c_x = vec![0f64; PSF_TAB];
+            for k in 1..PSF_TAB {
+                let m = 32;
+                let (a, h) = ((k - 1) as f64 * dx, dx / m as f64);
+                let mut s = along(a, s2) + along(a + dx, s2);
+                for i in 1..m {
+                    s += along(a + i as f64 * h, s2) * if i % 2 == 1 { 4.0 } else { 2.0 };
+                }
+                c_x[k] = c_x[k - 1] + s * h / 3.0;
+            }
+            let c_inf = c_x[PSF_TAB - 1] + 1.0 / (2.0 * pi2 * ALONG_X as f64);
+            let arm = (f_s * (1.0 - fh[c])) as f64 / 4.0;
+            for k in 0..PSF_TAB {
+                tab[2 * PSF_TAB + k][c] = (arm * c_x[k] / c_inf) as f32;
+            }
+            spike_d[c] = (arm / (pc as f64 * c_inf)) as f32;
+            spike_p[c] = pc;
+            spike_s2[c] = s2 as f32;
+        }
+
+        // Picos transversal: tabela 3 = perfil P_c(|q|) (.a = envoltória: máximo de max_c P_c para
+        // |q'| ≥ q_k), tabela 4 = ∫ de −q_k a q_k.
+        let prof = cross_profile(&sp, ld_px);
+        let dq = PROF_Q / (PSF_TAB - 1) as f32;
+        let mut cumq = [[0f64; 3]; PSF_TAB];
+        for k in 1..PSF_TAB {
+            for c in 0..3 {
+                cumq[k][c] = cumq[k - 1][c] + (prof[k - 1][c] + prof[k][c]) * dq as f64; // 2 lados × meio trapézio
+            }
+        }
+        let mut env = 0f32;
+        for k in (0..PSF_TAB).rev() {
+            for c in 0..3 {
+                let total = cumq[PSF_TAB - 1][c].max(1e-30);
+                tab[3 * PSF_TAB + k][c] = (prof[k][c] / total) as f32;
+                tab[4 * PSF_TAB + k][c] = (cumq[k][c] / total) as f32;
+                env = env.max(tab[3 * PSF_TAB + k][c]);
+            }
+            tab[3 * PSF_TAB + k][3] = env;
+        }
+
+        // Asas B_c ρ⁻³ contínuas com a borda da textura; o que sobra da difração fora de R_t (ou o
+        // que falta) vai para o halo, que fica com f_h,c + δ_c.
         let mut rad_b = [0f32; 3];
         let mut halo_n = [0f32; 3];
         let mut norm = [0f32; 3];
         let halo_rho = HALO_RHO_LD * ld_px;
         let nh = (HALO_ALPHA - 2.0) / (2.0 * PI * halo_rho * halo_rho);
         for c in 0..3 {
-            let ld_c = ld_px * lam_eff[c] / LAMBDA_REF;
-            spike_d[c] = (1.0 - fh[c]) * d_ld / ld_c;
-            spike_r1[c] = ld_c / (PI * VANE_W);
-            let spike_out = 4.0 * spike_d[c] * spike_r1[c] * (0.5 * PI - (r_tex / spike_r1[c]).atan());
-            let out = (1.0 - fh[c]) - ee_total[c];
-            rad_b[c] = (out - spike_out).max(0.0) * r_tex / (2.0 * PI);
-            halo_n[c] = fh[c] * nh;
-            norm[c] = ee_total[c] + spike_out + 2.0 * PI * rad_b[c] / r_tex + fh[c];
+            rad_b[c] = (edge[c] / edge_n.max(1) as f64) as f32;
+            let out = scale[c] - ee_total[c];
+            let wings = 2.0 * PI * rad_b[c] / r_tex;
+            let fh_c = (fh[c] + out - wings).max(0.0);
+            halo_n[c] = fh_c * nh;
+            norm[c] = ee_total[c] + wings + f_s * (1.0 - fh[c]) + fh_c;
         }
-        Psf { params: p, tex, tex_n: n as u32, r_tex, lambda_d_px: ld_px, tab, rad_b, spike_d, spike_r1, halo_n, halo_rho, norm }
+        Psf { params: p, tex, tex_n: n as u32, r_tex, lambda_d_px: ld_px, tab, rad_b, spike_d, spike_p, spike_s2, halo_n, halo_rho, norm }
     }
 
-    /// Bloco do UBO (psf[0..4]); ver psf.glsl.
-    pub fn ubo(&self) -> [[f32; 4]; 6] {
+    /// Bloco do UBO (psf[0..7]); ver psf.glsl.
+    pub fn ubo(&self) -> [[f32; 4]; 7] {
         let (s, c) = (-self.params.angle_deg).to_radians().sin_cos();
         let v = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
         [
             [self.r_tex, TEXEL_PX, self.tex_n as f32, self.halo_rho],
             [c, s, HALO_ALPHA, (PSF_TAB - 1) as f32 / self.r_tex],
-            v(self.rad_b, 0.0),
-            v(self.spike_d, 0.0),
-            v(self.spike_r1, 0.0),
-            v(self.halo_n, STRIP_HW),
+            v(self.rad_b, PROF_Q),
+            v(self.spike_d, self.params.fwhm_px),
+            v(self.spike_p, ALONG_X),
+            v(self.halo_n, 0.0),
+            v(self.spike_s2, 0.0),
         ]
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O halo absorve a diferença entre as asas contínuas e a energia que sobra fora de R_t: ela
+    /// tem de ser pequena (senão as asas estariam mal calibradas) e a soma dá 1.
+    #[test]
+    fn normalizacao_e_bordas() {
+        let p = Psf::build(PsfParams { fwhm_px: 1.3, angle_deg: 45.0, halo_fraction: 0.06 });
+        for c in 0..3 {
+            assert!((p.norm[c] - 1.0).abs() < 1e-3, "norma {:?}", p.norm);
+        }
+        let halo_frac = p.halo_n[1] / ((HALO_ALPHA - 2.0) / (2.0 * PI * p.halo_rho * p.halo_rho));
+        eprintln!("halo G = {halo_frac:.4} (f_h = 0.06), B = {:?}, D = {:?}, P = {:?}, σ² = {:?}", p.rad_b, p.spike_d, p.spike_p, p.spike_s2);
+        assert!((halo_frac - 0.06).abs() < 0.01);
+    }
+
+    #[test]
+    fn perfil_ao_longo() {
+        // σ = 0: sinc²; nulos em x inteiro, envoltória 1/(π²x²).
+        assert!((along(0.0, 0.0) - 1.0).abs() < 1e-9);
+        assert!(along(1.0, 0.0) < 1e-9);
+        assert!((along(0.5, 0.0) - 4.0 / (PI as f64 * PI as f64)).abs() < 1e-6);
+        // Série e fórmula batem na troca.
+        assert!((along(0.0199, 0.004) - along(0.0201, 0.004)).abs() < 1e-4);
+    }
+}

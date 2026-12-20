@@ -1,33 +1,65 @@
 #version 460
-// Cubemap da luz não resolvida centrado na câmera (ver src/sky.rs): um thread por texel, uma
-// integração gm_unresolved_radiance (sv-galaxy/glsl/galaxy_model.glsl) por texel, na direção do
-// centro do texel. Jitter do ponto de amostragem dentro de cada passo: Cranley–Patterson por texel
-// (hash fixo + n·φ), então montagens sucessivas com a câmera parada formam uma sequência de baixa
-// discrepância e a média acumulada (prev → dst) converge para a integral sem viés.
+// Luz não resolvida (ver src/sky.rs): um thread por texel, uma integração gm_unresolved_radiance
+// (sv-galaxy/glsl/galaxy_model.glsl) por texel, na direção do centro do texel. Duas variantes:
+//   * padrão: cubemap centrado na câmera (F×F×6, todas as direções);
+//   * SV_PATCH: mapa de detalhe alinhado à vista (W×H, projeção gnômica da câmera do mapa, texel
+//     ~1 px da tela), usado onde o cubemap ficaria grosso demais para o pixel.
+// Jitter do ponto de amostragem dentro de cada passo: Cranley–Patterson por texel (hash fixo +
+// n·φ), então montagens sucessivas com a câmera parada formam uma sequência de baixa discrepância
+// e a média acumulada (prev → dst) converge para a integral sem viés.
 #include "galaxy_model.glsl"
 #include "sky.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_faint;
+#ifdef SV_PATCH
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D u_prev;
+#else
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray u_dst;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2DArray u_prev;
+#endif
 
 layout(push_constant) uniform Push {
     vec4 cam;   // xyz = câmera (mundo, pc), w = m_lim
-    vec4 run;   // x = primeira linha (das 6F linhas: face·F + linha), y = nº de linhas, z = F, w = step_scale
+    vec4 run;   // x = primeira linha (bloco 8×8 no mapa), y = quantas, z = F (cubemap) ou W (mapa), w = step_scale
     uvec4 misc; // x = teto de passos, y = poeira (0/1), z = montagens já acumuladas em prev (0 = nenhuma), w = nº desta montagem
+#ifdef SV_PATCH
+    vec4 r0;    // r0..r2.xyz = colunas da rotação câmera do mapa → mundo;
+    vec4 r1;    // r0.w, r1.w = tangentes das meias-aberturas (x, y) do mapa, r2.w = H
+    vec4 r2;
+#endif
 } P;
 
 void main() {
-    uint F = uint(P.run.z);
+#ifdef SV_PATCH
+    // Um grupo por bloco 8×8 (o orçamento anda de bloco em bloco), blocos em ordem de linha.
+    // Direção do centro do texel na câmera do mapa: (x, y, −1) com x, y nas tangentes (gnômica:
+    // retas da tela são retas do mapa); linha 0 = topo.
+    uint W = uint(P.run.z);
+    uint H = uint(P.r2.w);
+    uint k = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint tile = uint(P.run.x) + k;
+    uint tx = (W + 7u) / 8u;
+    uint i = (tile % tx) * 8u + gl_LocalInvocationID.x;
+    uint j = (tile / tx) * 8u + gl_LocalInvocationID.y;
+    if (k >= uint(P.run.y) || i >= W || j >= H) {
+        return;
+    }
+    vec2 st = (vec2(i, j) + 0.5) / vec2(W, H) * 2.0 - 1.0;
+    vec3 rd = normalize(mat3(P.r0.xyz, P.r1.xyz, P.r2.xyz) * vec3(st.x * P.r0.w, -st.y * P.r1.w, -1.0));
+    uint row = j;
+    ivec2 tc = ivec2(i, j);
+#else
     uint i = gl_GlobalInvocationID.x;
     uint rl = gl_GlobalInvocationID.y;
+    uint lr = uint(P.run.x) + rl;
+    uint F = uint(P.run.z);
     // Linha lógica r ∈ [0, 6F), em blocos de 8 (um grupo de trabalho): bloco b = r/8, face = b mod 6,
     // linha j = (b/6)·8 + r mod 8 (F é múltiplo de 8). Cada fatia de montagem cobre as 6 faces por
     // igual (as faces que veem o disco custam muito mais que as outras), então o custo por quadro
     // fica uniforme e o orçamento de src/sky.rs acerta; dentro de um grupo, uma face só.
-    uint lr = uint(P.run.x) + rl;
     if (i >= F || rl >= uint(P.run.y) || lr >= 6u * F) {
         return;
     }
@@ -37,10 +69,11 @@ void main() {
     uint row = face * F + j;
     vec2 st = (vec2(i, j) + 0.5) / float(F) * 2.0 - 1.0;
     vec3 rd = sky_cube_dir(face, st);
+    ivec3 tc = ivec3(i, j, face);
+#endif
     float h = float(sky_hash(i + sky_hash(row)) >> 8) * (1.0 / 16777216.0);
     float jitter = fract(h + float(P.misc.w) * 0.6180339887498949);
     vec3 L = gm_unresolved_radiance(P.cam.xyz, rd, P.cam.w, P.misc.y != 0u, u_faint, P.run.w, int(P.misc.x), jitter);
-    ivec3 tc = ivec3(i, j, face);
     if (P.misc.z > 0u) {
         vec3 old = imageLoad(u_prev, tc).rgb;
         L = old + (L - old) / float(P.misc.z + 1u);

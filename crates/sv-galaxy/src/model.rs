@@ -7,13 +7,15 @@
 //!
 //! Populações (índices `POP_*`):
 //! * disco fino em 3 faixas de idade (jovem 0–0.15 Gyr, intermediário 0.15–2 Gyr, velho 2–10 Gyr)
-//!   com escalas verticais crescentes e modulação por 4 braços espirais logarítmicos (forte nas
-//!   jovens, fraca nas velhas) mais o Braço Local;
+//!   com escalas verticais crescentes e modulação pelos braços espirais observados (trechos de
+//!   Reid et al. 2019, ver [ARMS]: 2 maiores + 2 menores + o esporão Local, irregulares;
+//!   contraste forte nas jovens, ~10–20% nas velhas) e pela barra longa;
 //! * disco espesso, bojo/barra triaxial (Dwek et al. 1995, modelo G2) e halo achatado r⁻³.
 
 use std::sync::OnceLock;
 
 use glam::DVec3;
+use rayon::prelude::*;
 use sv_core::frame::SUN_POS;
 
 pub const N_POP: usize = 6;
@@ -40,34 +42,118 @@ pub const THIN_RD: f64 = 2600.0;
 pub const THICK_RD: f64 = 2000.0;
 /// Alturas de escala (pc): fino jovem, intermediário, velho, espesso.
 pub const DISK_HZ: [f64; N_DISK] = [65.0, 150.0, 300.0, 900.0];
-/// Peso relativo em coluna (estrelas por pc² em R0, média azimutal) das 3 faixas do disco fino:
-/// ∝ estrelas formadas em cada faixa de idade (taxa de formação × duração).
-pub const THIN_COLUMN_W: [f64; 3] = [0.15 * 0.45, 1.85 * 1.0, 8.0];
+/// Fração da densidade local (no Sol) do disco fino em cada faixa de idade (jovem, intermediária,
+/// velha). Âncora da calibração das contagens locais: são os valores do modelo anterior (braços
+/// regulares), que davam as contagens V < 6…9 certas; os braços novos não mexem na vizinhança.
+pub const THIN_LOCAL_FRAC: [f64; 3] = [0.023_240, 0.276_112, 0.700_648];
 /// Buraco central das populações jovens: fator `1 − h·exp(−(R/R_HOLE)²)`.
 pub const THIN_HOLE: [f64; 3] = [0.92, 0.75, 0.0];
 pub const R_HOLE: f64 = 3000.0;
 
-/// Braços espirais: 4 braços logarítmicos, pitch 12.8° (tan = 0.2272). Fase ψ = φ − ln(R/R0)/tan p − φ0;
-/// cristas em ψ = k·π/2. φ0 põe Sagitário a 7.0 kpc e Perseu a 10.0 kpc na linha Sol–centro.
-pub const ARM_INV_TAN_PITCH: f64 = 1.0 / 0.2272;
-pub const ARM_PHI0: f64 = 0.6846;
-/// Amplitude da modulação (0 = nenhuma, 1 = tudo nos braços) e forma cos^(2n)(2ψ), n = 3, 2, 1.
-pub const ARM_AMP: [f64; 3] = [0.93, 0.35, 0.12];
-/// 1/média azimutal de cos⁶, cos⁴, cos².
-pub const ARM_INV_MEAN: [f64; 3] = [16.0 / 5.0, 8.0 / 3.0, 2.0];
-/// Os braços nascem nas pontas da barra e somem no disco externo.
-pub const ARM_R_IN0: f64 = 2800.0;
-pub const ARM_R_IN1: f64 = 4300.0;
-pub const ARM_R_OUT0: f64 = 14000.0;
-pub const ARM_R_OUT1: f64 = 19000.0;
-/// Braço Local (Órion): segmento de espiral (pitch 11.5°) que passa `LOCAL_ARM_R` no azimute do Sol.
-pub const LOCAL_ARM_R: f64 = 8400.0;
-pub const LOCAL_ARM_INV_TAN: f64 = 1.0 / 0.2035;
-pub const LOCAL_ARM_SIN: f64 = 0.1994;
-pub const LOCAL_ARM_W: f64 = 320.0;
-pub const LOCAL_ARM_PHI_C: f64 = -0.05;
-pub const LOCAL_ARM_PHI_SIG: f64 = 0.33;
-pub const LOCAL_ARM_AMP: [f64; 3] = [1.2, 0.25, 0.05];
+/// Estrutura espiral observada da Via Láctea: trechos log-espirais de Reid et al. 2019 (ApJ 885,
+/// 131, Tabela 2: ajuste às paralaxes de masers), estendidos além do trecho medido (que cobre
+/// sobretudo o 1º e o 2º quadrantes) até a barra por dentro e até ~13–16 kpc por fora.
+///
+/// Azimute de Reid: β = π − φ (0 na direção do Sol, crescendo no sentido da rotação, horário visto
+/// do polo norte). Cada braço: ln R(β) = ln R_k − t(β)·(β − β_k), t = tan ψ por trechos (o pitch
+/// muda na "quina" β_k e nas extensões). Os dois braços MAIORES (Escudo–Centauro–OSC e Perseu)
+/// nascem nas pontas da barra longa e aparecem em todas as idades; os MENORES (Sagitário–Carina e
+/// Norma–Externo) e o esporão Local são sobretudo gás e estrelas jovens (Churchwell et al. 2009,
+/// GLIMPSE; Benjamin 2008). Larguras: w(R) = 336 + 36·(R − 8.15 kpc) pc (Reid+2019) como σ da
+/// gaussiana transversal das jovens; intermediárias √2·w, velhas 2·w.
+///
+/// Extensões (NÃO medidas; escolhidas para fechar a geometria):
+/// * Escudo–Centauro continua com ψ = 14.1° para fora até β = −250° (R ≈ 16 kpc, o OSC);
+/// * Perseu, por dentro de β = 115°, abre para 13° e termina na ponta distante da barra
+///   (β ≈ 207°, R ≈ 5 kpc), como sugerem Reid+2019 (§ 4, "pode começar perto de (−3.5, −0.5) kpc");
+/// * Sagitário–Carina, por dentro de β = 97°, 8.5° até a barra (≈ (−3, −3) kpc de Reid); por fora
+///   (Carina, 4º quadrante) segue com 17.1° até β = −125°;
+/// * Norma liga-se ao braço Externo com 9.5° (o ψ> do Externo é 9.4°: a ligação fecha sozinha em
+///   R_k = 12.24 kpc após 347°), e o Externo segue com 3°.
+/// O braço de 3 kpc e o "Connecting arm" (ligados à barra, não espirais) ficaram de fora.
+#[derive(Clone, Copy, Debug)]
+pub struct ArmDef {
+    pub name: &'static str,
+    /// Extensão em β (graus): ponta externa e interna, e as rampas (graus) em cada ponta.
+    pub b_min: f64,
+    pub b_max: f64,
+    pub tau_out: f64,
+    pub tau_in: f64,
+    /// Quina: β_k (graus), R_k (kpc, com R0 = 8.15 de Reid; reescalado para o nosso R0), pitch
+    /// (graus) para β < β_k e β > β_k.
+    pub b_k: f64,
+    pub r_k: f64,
+    pub psi_lo: f64,
+    pub psi_hi: f64,
+    /// Extensões: novo pitch abaixo de b_lo2, abaixo de b_lo3 (< b_lo2) e acima de b_hi2.
+    pub b_lo2: f64,
+    pub psi_lo2: f64,
+    pub b_lo3: f64,
+    pub psi_lo3: f64,
+    pub b_hi2: f64,
+    pub psi_hi2: f64,
+    /// Pesos do braço nas populações jovem, intermediária, velha e na poeira.
+    pub w: [f64; 4],
+    /// Fase das irregularidades (rad).
+    pub ph: f64,
+}
+
+pub const N_ARMS: usize = 5;
+/// Sem extensão: quina "nunca alcançada" e o mesmo pitch.
+const NO: f64 = -1.0e4;
+pub const ARMS: [ArmDef; N_ARMS] = [
+    ArmDef { name: "Escudo-Centauro-OSC", b_min: -250.0, b_max: 110.0, tau_out: 60.0, tau_in: 15.0, b_k: 23.0, r_k: 4.91, psi_lo: 14.1, psi_hi: 12.1, b_lo2: NO, psi_lo2: 14.1, b_lo3: NO, psi_lo3: 14.1, b_hi2: -NO, psi_hi2: 12.1, w: [1.0, 1.0, 1.0, 1.0], ph: 0.0 },
+    ArmDef { name: "Sagitário-Carina", b_min: -125.0, b_max: 230.0, tau_out: 50.0, tau_in: 15.0, b_k: 24.0, r_k: 6.04, psi_lo: 17.1, psi_hi: 1.0, b_lo2: NO, psi_lo2: 17.1, b_lo3: NO, psi_lo3: 17.1, b_hi2: 97.0, psi_hi2: 8.5, w: [1.0, 0.6, 0.25, 0.7], ph: 1.7 },
+    ArmDef { name: "Perseu", b_min: -140.0, b_max: 215.0, tau_out: 50.0, tau_in: 15.0, b_k: 40.0, r_k: 8.87, psi_lo: 10.3, psi_hi: 8.7, b_lo2: NO, psi_lo2: 10.3, b_lo3: NO, psi_lo3: 10.3, b_hi2: 115.0, psi_hi2: 13.0, w: [1.0, 1.0, 1.0, 1.0], ph: 3.1 },
+    ArmDef { name: "Norma-Externo", b_min: -410.0, b_max: 60.0, tau_out: 50.0, tau_in: 10.0, b_k: 18.0, r_k: 4.46, psi_lo: -1.0, psi_hi: 19.5, b_lo2: 5.0, psi_lo2: 9.5, b_lo3: -342.0, psi_lo3: 3.0, b_hi2: -NO, psi_hi2: 19.5, w: [0.8, 0.5, 0.25, 1.0], ph: 4.6 },
+    ArmDef { name: "Local", b_min: -35.0, b_max: 55.0, tau_out: 25.0, tau_in: 25.0, b_k: 9.0, r_k: 8.26, psi_lo: 11.4, psi_hi: 11.4, b_lo2: NO, psi_lo2: 11.4, b_lo3: NO, psi_lo3: 11.4, b_hi2: -NO, psi_hi2: 11.4, w: [0.5, 0.2, 0.0, 0.3], ph: 5.9 },
+];
+/// Voltas avaliadas: (braço, deslocamento em β). Norma–Externo cobre 470° e tem duas voltas.
+pub const N_WIND: usize = 6;
+pub const WIND_ARM: [usize; N_WIND] = [0, 1, 2, 3, 3, 4];
+pub const WIND_OFS: [f64; N_WIND] = [0.0, 0.0, 0.0, 0.0, -std::f64::consts::TAU, 0.0];
+/// Contraste dos braços por população (jovem, intermediária, velha): fator de densidade
+/// 1 + a·(S − S̄(R))/S̄(R), S = soma dos perfis dos braços, S̄(R) = sua média azimutal no anel (os
+/// braços redistribuem as estrelas no azimute sem mudar o perfil radial do disco). Jovens: quase
+/// tudo nos braços (interbraço ~8% da média); velhas: ±10–15% em torno da média do anel (p10 0.91,
+/// p90 1.13 em 6–12 kpc; ver `examples/diagnostics.rs`, seção model).
+pub const ARM_AMP: [f64; 3] = [0.92, 0.35, 0.10];
+/// Piso de S̄ no denominador (onde quase não há braço, o fator fica ~1 em vez de explodir).
+pub const ARM_FLOOR: [f64; 4] = [0.03, 0.03, 0.03, 0.03];
+/// 1 = onde não há braços (S̄ < piso: o disco interno, antes das pontas da barra) a população fica
+/// no nível interbraço 1 − a (jovens e intermediárias: pouca formação estelar ali); 0 = média 1
+/// em todo anel (velhas: a luz do disco interno vai para a barra).
+pub const ARM_DEPLETE: [f64; 3] = [1.0, 1.0, 0.0];
+/// Tabela de S̄(R): ARM_MEAN_N anéis de ARM_MEAN_DR pc.
+pub const ARM_MEAN_N: usize = 64;
+/// Corte radial dos perfis dos braços (pc): 0 abaixo de [0], 1 acima de [1].
+pub const ARM_R_CUT: [f64; 2] = [800.0, 1600.0];
+pub const ARM_MEAN_DR: f64 = 400.0;
+/// Irregularidades (funções determinísticas de β ao longo de cada braço, com a fase do braço):
+/// ondulação da posição (em ln R), variação da largura, modulação da densidade, falhas (jovens)
+/// e "penas" (feathers) que saem da borda externa com pitch ~40°.
+pub const ARM_WOB: [f64; 2] = [0.035, 0.02];
+pub const ARM_WIDTH_VAR: f64 = 0.25;
+pub const ARM_MOD: [f64; 2] = [0.25, 0.15];
+/// Penas: frequência em β (rad⁻¹; espaçamento ~1.2 kpc em R0), Δtan ψ em relação ao braço,
+/// intensidade relativa ao pico do braço (jovens) e alcance (em σ).
+pub const FEATHER_K: f64 = 40.0;
+pub const FEATHER_DT: f64 = 0.6;
+pub const FEATHER_AMP: f64 = 0.4;
+pub const FEATHER_REACH: f64 = 1.5;
+/// Faixa de poeira na borda INTERNA (côncava) do braço: centro a −DUST_LANE_OFS·σ, largura
+/// DUST_LANE_W·σ (σ = largura das jovens).
+pub const DUST_LANE_OFS: f64 = 0.7;
+pub const DUST_LANE_W: f64 = 1.0;
+
+/// Barra longa (Wegg, Gerhard & Portail 2015: semieixo ~5 kpc, fina): no disco intermediário e
+/// velho, modulação m = 2 de média azimutal 1 (não muda a luz total) ao longo do eixo da barra
+/// (o mesmo ângulo do bojo/barra, BAR_COS/BAR_SIN): 1 + B(R)·(cos¹⁶(φ − φ_b)/⟨cos¹⁶⟩ − 1),
+/// B(R) = BAR_AMP·subida em R ∈ [1.0, 2.2] kpc·descida em [4.3, 5.4] kpc.
+pub const LONG_BAR_AMP: [f64; 3] = [0.0, 0.4, 0.6];
+pub const LONG_BAR_R: [f64; 4] = [1000.0, 2200.0, 4300.0, 5400.0];
+/// 1/⟨cos¹⁶⟩ = 32768/6435.
+pub const LONG_BAR_INV_MEAN: f64 = 32768.0 / 6435.0;
 
 /// Bojo/barra (G2 de Dwek+95): ρ ∝ exp(−r_s²/2), r_s⁴ = ((x'/x0)² + (y'/y0)²)² + (z/z0)⁴.
 /// Eixo maior a 27° da linha Sol–centro, ponta próxima em longitudes positivas (+Y).
@@ -111,11 +197,13 @@ pub const HALO_RC: f64 = 1000.0;
 /// emissora do FIR do COBE dá ~5 kpc, Misiriotis+2006 — INCERTO, outros ajustes dão 3–5 kpc);
 /// disco interno pobre em poeira dentro de ~3 kpc (buraco) exceto o disco nuclear / zona
 /// molecular central (R ≲ 250 pc, amplitude ajustada para A_V(Sgr A*) ≈ 27–29); braços com
-/// contraste moderado (o de 0.65 punha 2 mag a mais na janela de Baade, no braço de Sagitário).
-/// Mais algumas nuvens escuras próximas e conhecidas ([`DUST_CLOUDS`]). DUST_AV_SUN = 1.1 mag/kpc é o
-/// valor SUAVE (sem ruído); a mediana sobre linhas de visada no plano dá ~0.82 mag/kpc (a mediana
-/// do fator log-normal é 1/DUST_NOISE_NORM ≈ 0.7, a média é 1).
-pub const DUST_AV_SUN: f64 = 1.1e-3;
+/// contraste moderado (faixas na borda interna dos braços estelares; mais forte punha mag a mais na
+/// janela de Baade, que cruza o braço de Sagitário a ~1.2 kpc).
+/// Mais algumas nuvens escuras próximas e conhecidas ([`DUST_CLOUDS`]). DUST_AV_SUN = 1.0 mag/kpc é o
+/// valor SUAVE (sem ruído) MÉDIO no anel R = R0 (o Sol, num interbraço, tem ~0.93 disso); a
+/// mediana sobre linhas de visada no plano dá ~0.78 mag/kpc (a mediana do fator log-normal é
+/// 1/DUST_NOISE_NORM ≈ 0.7, a média é 1).
+pub const DUST_AV_SUN: f64 = 1.0e-3;
 pub const DUST_RD: f64 = 3000.0;
 pub const DUST_HZ: f64 = 100.0;
 pub const DUST_R_FLARE: f64 = 8000.0;
@@ -124,14 +212,9 @@ pub const DUST_R_HOLE: f64 = 3000.0;
 /// Disco nuclear (zona molecular central): A_V/pc no centro e raio gaussiano (pc).
 pub const DUST_NUC_AV: f64 = 0.16;
 pub const DUST_NUC_R: f64 = 250.0;
-pub const DUST_ARM_AMP: f64 = 0.4;
-/// Deslocamento de fase: a faixa de poeira fica na borda interna do braço.
-pub const DUST_ARM_DPSI: f64 = 0.06;
-/// Ondulação da fase dos braços da poeira (rad em ψ; o espaçamento entre braços é π/2) e
-/// modulação do contraste ao longo do braço (fração): ver [`Model::dust_plane`].
-pub const DUST_ARM_WOB: [f64; 2] = [0.12, 0.07];
-pub const DUST_ARM_FRAG: f64 = 0.45;
-pub const DUST_LOCAL_AMP: f64 = 0.5;
+/// Contraste dos braços na poeira (mesma forma 1 − a + a·S/S̄ das estrelas; S = faixas de poeira
+/// na borda interna dos mesmos braços, ver [`DUST_LANE_OFS`]).
+pub const DUST_ARM_AMP: f64 = 0.2;
 /// Ruído da poeira ([`dust_noise`]): fator log-normal exp(S·n)/DUST_NOISE_NORM, n ≈ N(0, 1) =
 /// fBm de [`DUST_NOISE_OCT`] oitavas de ruído de gradiente+valor sobre hash inteiro (NÃO periódico:
 /// cada célula tem gradiente e valor próprios), com rotação 3D irracional e deslocamento entre as
@@ -243,10 +326,56 @@ pub fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Braço em unidades de trabalho (rad, ln pc), derivado de [`ArmDef`]; o GLSL traz os mesmos
+/// números (`GM_ARM_*`).
+#[derive(Clone, Copy, Debug)]
+pub struct ArmW {
+    pub b_min: f64,
+    pub b_max: f64,
+    pub tau_out: f64,
+    pub tau_in: f64,
+    pub b_k: f64,
+    pub ln_rk: f64,
+    pub t_lo: f64,
+    pub t_hi: f64,
+    pub b_lo2: f64,
+    pub dt_lo2: f64,
+    pub b_lo3: f64,
+    pub dt_lo3: f64,
+    pub b_hi2: f64,
+    pub dt_hi2: f64,
+    pub w: [f64; 4],
+    pub ph: f64,
+}
+
+impl ArmW {
+    fn new(a: &ArmDef) -> ArmW {
+        let t = |deg: f64| deg.to_radians().tan();
+        ArmW {
+            b_min: a.b_min.to_radians(),
+            b_max: a.b_max.to_radians(),
+            tau_out: a.tau_out.to_radians(),
+            tau_in: a.tau_in.to_radians(),
+            b_k: a.b_k.to_radians(),
+            ln_rk: (a.r_k * 1000.0 * R0 / 8150.0).ln(),
+            t_lo: t(a.psi_lo),
+            t_hi: t(a.psi_hi),
+            b_lo2: a.b_lo2.to_radians(),
+            dt_lo2: t(a.psi_lo2) - t(a.psi_lo),
+            b_lo3: a.b_lo3.to_radians(),
+            dt_lo3: t(a.psi_lo3) - t(a.psi_lo2),
+            b_hi2: a.b_hi2.to_radians(),
+            dt_hi2: t(a.psi_hi2) - t(a.psi_hi),
+            w: a.w,
+            ph: a.ph,
+        }
+    }
+}
+
 /// Normalizações derivadas (calculadas uma vez; o GLSL traz os mesmos números como literais).
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
-    /// Densidade no plano (z = 0) em R0, média azimutal, de cada população de disco.
+    /// Densidade no plano (z = 0) em R0, sem braços nem barra, de cada população de disco.
     pub n_disk: [f64; N_DISK],
     /// Densidade central do bojo.
     pub n_bulge: f64,
@@ -256,52 +385,41 @@ pub struct Model {
     pub dust_a0: f64,
     /// Nuvens escuras próximas em coordenadas de mundo.
     pub clouds: [CloudW; N_CLOUDS],
-}
-
-/// Termos dependentes de (x, y) comuns a estrelas e poeira.
-#[derive(Clone, Copy, Debug)]
-pub struct ArmTerms {
-    /// cos²(2ψ) dos 4 braços principais.
-    pub c2: f64,
-    /// Envelope radial dos braços (0..1).
-    pub env: f64,
-    /// Crista gaussiana do Braço Local (0..1).
-    pub local: f64,
-}
-
-#[inline]
-pub fn arm_terms(x: f64, y: f64, r: f64, dpsi: f64) -> ArmTerms {
-    let rr = r.max(1.0);
-    let phi = y.atan2(x);
-    let lnr = (rr / R0).ln();
-    let psi = phi - lnr * ARM_INV_TAN_PITCH - ARM_PHI0 + dpsi;
-    let c = (2.0 * psi).cos();
-    let env = smoothstep(ARM_R_IN0, ARM_R_IN1, r) * (1.0 - smoothstep(ARM_R_OUT0, ARM_R_OUT1, r));
-    // azimute relativo ao do Sol (φ = π), em (−π, π]
-    let dphi = if phi > 0.0 { phi - std::f64::consts::PI } else { phi + std::f64::consts::PI };
-    let delta = dphi - (rr / LOCAL_ARM_R).ln() * LOCAL_ARM_INV_TAN;
-    let d = rr * delta * LOCAL_ARM_SIN / LOCAL_ARM_W;
-    let a = (dphi - LOCAL_ARM_PHI_C) / LOCAL_ARM_PHI_SIG;
-    let local = (-0.5 * (d * d + a * a)).exp();
-    ArmTerms { c2: c * c, env, local }
+    /// Braços em unidades de trabalho.
+    pub arms: [ArmW; N_ARMS],
+    /// S̄(R): média azimutal dos perfis dos braços [jovem, intermediária, velha, poeira] em anéis
+    /// de raio i·ARM_MEAN_DR (interpolação linear): o fator dos braços tem média 1 em cada anel.
+    pub arm_mean: [[f64; 4]; ARM_MEAN_N],
 }
 
 impl Model {
     fn new() -> Model {
         let clouds = std::array::from_fn(|i| CloudW::new(&DUST_CLOUDS[i]));
-        let mut m = Model { n_disk: [1.0; N_DISK], n_bulge: 1.0, n_halo: 1.0, dust_a0: 1.0, clouds };
-        // Disco fino: densidade no plano ∝ coluna / (2 h); escala global para a densidade local.
-        let mut thin = [0.0; 3];
-        for p in 0..3 {
-            thin[p] = THIN_COLUMN_W[p] / (2.0 * DISK_HZ[p]);
-            m.n_disk[p] = thin[p];
-        }
+        let arms = std::array::from_fn(|i| ArmW::new(&ARMS[i]));
+        let mut m = Model { n_disk: [1.0; N_DISK], n_bulge: 1.0, n_halo: 1.0, dust_a0: 1.0, clouds, arms, arm_mean: [[0.0; 4]; ARM_MEAN_N] };
+        // S̄(R): média azimutal dos perfis em anéis (linhas em paralelo, cada uma determinística).
+        let means: Vec<[f64; 4]> = (0..ARM_MEAN_N)
+            .into_par_iter()
+            .map(|i| {
+                let r = i as f64 * ARM_MEAN_DR;
+                let nphi = 4096;
+                let mut acc = [0.0; 4];
+                for j in 0..nphi {
+                    let phi = (j as f64 + 0.5) / nphi as f64 * std::f64::consts::TAU;
+                    let s = m.spiral(r * phi.cos(), r * phi.sin(), r);
+                    for k in 0..4 {
+                        acc[k] += s[k];
+                    }
+                }
+                acc.map(|a| a / nphi as f64)
+            })
+            .collect();
+        m.arm_mean.copy_from_slice(&means);
+        // Disco fino: densidade local de cada faixa de idade fixada (THIN_LOCAL_FRAC).
         let s = m.disk_surface(SUN_POS.x, SUN_POS.y);
         let z = SUN_POS.z.abs();
-        let local_thin: f64 = (0..3).map(|p| s[p] * (-z / DISK_HZ[p]).exp()).sum();
-        let scale = RHO_SUN * (1.0 - THICK_LOCAL_FRAC - HALO_LOCAL_FRAC) / local_thin;
         for p in 0..3 {
-            m.n_disk[p] = thin[p] * scale;
+            m.n_disk[p] = RHO_SUN * (1.0 - THICK_LOCAL_FRAC - HALO_LOCAL_FRAC) * THIN_LOCAL_FRAC[p] / (s[p] * (-z / DISK_HZ[p]).exp());
         }
         m.n_disk[3] = RHO_SUN * THICK_LOCAL_FRAC / (s[3] * (-z / DISK_HZ[3]).exp());
         // Halo.
@@ -321,26 +439,99 @@ impl Model {
         }
         j *= 2.0 * std::f64::consts::TAU * h * h;
         m.n_bulge = BULGE_N_STARS / (BULGE_X0 * BULGE_Y0 * BULGE_Z0 * j);
-        // Poeira: DUST_AV_SUN no plano, na posição do Sol, com ruído médio.
-        m.dust_a0 = DUST_AV_SUN / m.dust_plane(SUN_POS.x, SUN_POS.y).0;
+        // Poeira: DUST_AV_SUN = média azimutal no plano em R0 (sem ruído; o fator dos braços tem
+        // média 1 no anel). O Sol em si fica num interbraço, com menos poeira.
+        m.dust_a0 = DUST_AV_SUN / (1.0 - DUST_HOLE * (-R0 * R0 / (DUST_R_HOLE * DUST_R_HOLE)).exp());
         m
+    }
+
+    /// Perfis somados dos braços em (x, y), sem normalizar: [jovem, intermediária, velha, poeira].
+    /// Para cada volta de cada braço: posição ln R_braço(β) por trechos + ondulação; distância
+    /// d ≈ R·(ln R − ln R_braço) (a correção cos ψ ≈ 0.98 foi omitida); gaussianas de σ = w(R),
+    /// √2·w, 2·w (uma exp e dois quadrados); faixa de poeira deslocada para dentro; penas na borda
+    /// externa; rampas nas pontas. Contínuo em toda parte (as voltas se recortam em pontos onde a
+    /// rampa vale 0).
+    #[inline]
+    pub fn spiral(&self, x: f64, y: f64, r: f64) -> [f64; 4] {
+        use std::f64::consts::{PI, TAU};
+        let rr = r.max(1.0);
+        let lnr = rr.ln();
+        let beta0 = PI - y.atan2(x);
+        let sig0 = (336.0 + 0.036 * (rr - 8150.0)).max(120.0);
+        let mut s = [0.0; 4];
+        for k in 0..N_WIND {
+            let a = &self.arms[WIND_ARM[k]];
+            let lo = a.b_max - TAU;
+            let b = lo + (beta0 - lo).rem_euclid(TAU) + WIND_OFS[k];
+            let taper = smoothstep(a.b_min, a.b_min + a.tau_out, b) * (1.0 - smoothstep(a.b_max - a.tau_in, a.b_max, b));
+            let db = b - a.b_k;
+            let ln_arm = a.ln_rk - a.t_lo * db.min(0.0) - a.t_hi * db.max(0.0) - a.dt_lo2 * (b - a.b_lo2).min(0.0) - a.dt_lo3 * (b - a.b_lo3).min(0.0) - a.dt_hi2 * (b - a.b_hi2).max(0.0)
+                + ARM_WOB[0] * (2.3 * b + a.ph).sin()
+                + ARM_WOB[1] * (5.9 * b + 1.7 * a.ph).sin();
+            let u = lnr - ln_arm;
+            let d = rr * u;
+            let sig = sig0 * (1.0 + ARM_WIDTH_VAR * (3.7 * b + 2.3 * a.ph).sin());
+            let x2 = d * d / (2.0 * sig * sig);
+            let e_old = (-0.25 * x2).exp();
+            let e_mid = e_old * e_old;
+            let e_y = e_mid * e_mid;
+            let amod = 1.0 + ARM_MOD[0] * (1.9 * b + 0.7 * a.ph).sin() + ARM_MOD[1] * (4.7 * b + 3.1 * a.ph).sin();
+            let gap = smoothstep(-0.95, -0.5, (2.7 * b + 1.3 * a.ph).sin());
+            let chi = FEATHER_K * (b + u / FEATHER_DT) + 1.5 * (13.0 * b + a.ph).sin();
+            let c = 0.5 + 0.5 * chi.cos();
+            let c2 = c * c;
+            let c4 = c2 * c2;
+            let fea = c4 * c4 * smoothstep(-0.3, 0.7, (0.21 * chi + 2.0 * a.ph).sin()) * smoothstep(0.4 * sig, sig, d) * (-d.max(0.0) / (FEATHER_REACH * sig)).exp();
+            let tl = (d + DUST_LANE_OFS * sig) / (DUST_LANE_W * sig);
+            let ed = (-0.5 * tl * tl).exp();
+            s[0] += taper * amod * gap * a.w[0] * (e_y + FEATHER_AMP * fea);
+            s[1] += taper * amod * (0.5 + 0.5 * gap) * a.w[1] * e_mid;
+            s[2] += taper * a.w[2] * e_old;
+            s[3] += taper * amod * a.w[3] * (ed + 0.6 * FEATHER_AMP * fea);
+        }
+        // d = R·(ln R − ln R_braço) encolhe para R → 0: sem o corte, todas as voltas se acenderiam
+        // junto ao centro (os braços de verdade começam a ~3.4 kpc, nas pontas da barra).
+        let cut = smoothstep(ARM_R_CUT[0], ARM_R_CUT[1], r);
+        s.map(|v| v * cut)
+    }
+
+    /// S̄(R) interpolado (linear; constante além da tabela).
+    #[inline]
+    pub fn arm_mean_at(&self, r: f64) -> [f64; 4] {
+        let u = (r * (1.0 / ARM_MEAN_DR)).min((ARM_MEAN_N - 1) as f64 - 1e-9);
+        let i = u as usize;
+        let f = u - i as f64;
+        let (a, b) = (&self.arm_mean[i], &self.arm_mean[i + 1]);
+        std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
     }
 
     /// Densidade no plano z = 0 das 4 populações de disco em (x, y).
     #[inline]
     pub fn disk_surface(&self, x: f64, y: f64) -> [f64; N_DISK] {
+        let r = (x * x + y * y).sqrt();
+        self.disk_surface_arms(x, y, r, &self.spiral(x, y, r), &self.arm_mean_at(r))
+    }
+
+    /// [`Self::disk_surface`] com os braços já avaliados (`sp` = [`Self::spiral`], `sm` =
+    /// [`Self::arm_mean_at`] em r): o laço da luz não resolvida avalia os braços uma vez por passo
+    /// para estrelas e poeira.
+    #[inline]
+    pub fn disk_surface_arms(&self, x: f64, y: f64, r: f64, sp: &[f64; 4], sm: &[f64; 4]) -> [f64; N_DISK] {
         let r2 = x * x + y * y;
-        let r = r2.sqrt();
-        let t = arm_terms(x, y, r, 0.0);
         let er = (-(r - R0) / THIN_RD).exp();
         let hole = (-r2 / (R_HOLE * R_HOLE)).exp();
-        let c2 = t.c2;
-        let shape = [c2 * c2 * c2, c2 * c2, c2];
+        // barra longa: cos²(φ − φ_b) sem atan
+        let cb = (x * BAR_COS + y * BAR_SIN) / r.max(1.0);
+        let c2 = cb * cb;
+        let c4 = c2 * c2;
+        let c8 = c4 * c4;
+        let bar = smoothstep(LONG_BAR_R[0], LONG_BAR_R[1], r) * (1.0 - smoothstep(LONG_BAR_R[2], LONG_BAR_R[3], r)) * (c8 * c8 * LONG_BAR_INV_MEAN - 1.0);
         let mut out = [0.0; N_DISK];
         for p in 0..3 {
-            let a = ARM_AMP[p] * t.env;
-            let f = 1.0 - a + a * shape[p] * ARM_INV_MEAN[p] + LOCAL_ARM_AMP[p] * t.local;
-            out[p] = self.n_disk[p] * er * (1.0 - THIN_HOLE[p] * hole) * f;
+            let den = sm[p].max(ARM_FLOOR[p]);
+            let dep = ARM_DEPLETE[p] + (1.0 - ARM_DEPLETE[p]) * sm[p] / den;
+            let f = 1.0 - ARM_AMP[p] * dep + ARM_AMP[p] * sp[p] / den;
+            out[p] = self.n_disk[p] * er * (1.0 - THIN_HOLE[p] * hole) * f * (1.0 + LONG_BAR_AMP[p] * bar);
         }
         out[3] = self.n_disk[3] * (-(r - R0) / THICK_RD).exp();
         out
@@ -384,17 +575,15 @@ impl Model {
     pub fn dust_plane(&self, x: f64, y: f64) -> (f64, f64) {
         let r2 = x * x + y * y;
         let r = r2.sqrt();
-        // braços da poeira menos regulares que os das estrelas (só a poeira: a fase das estrelas é
-        // intocável): pitch ondulado e contraste que varia ao longo de cada braço; harmônicos
-        // inteiros em φ (contínuos na costura ±π), cada braço com um padrão diferente
-        let phi = y.atan2(x);
-        let lx = (r.max(1.0) * (1.0 / R0)).ln();
-        let wob = DUST_ARM_WOB[0] * (3.0 * phi + 9.0 * lx + 0.7).sin() + DUST_ARM_WOB[1] * (7.0 * phi - 13.0 * lx + 2.1).sin();
-        let frag = 1.0 + DUST_ARM_FRAG * (3.0 * phi - 11.0 * lx + 1.3).sin();
-        let t = arm_terms(x, y, r, DUST_ARM_DPSI + wob);
-        let a = DUST_ARM_AMP * t.env * frag;
-        let c6 = t.c2 * t.c2 * t.c2;
-        let arm = 1.0 - a + a * c6 * ARM_INV_MEAN[0] + DUST_LOCAL_AMP * t.local;
+        self.dust_plane_arms(r2, r, self.spiral(x, y, r)[3], self.arm_mean_at(r)[3])
+    }
+
+    /// [`Self::dust_plane`] com os braços já avaliados (`sd`, `sm` = componente de poeira de
+    /// [`Self::spiral`] e de [`Self::arm_mean_at`] em r).
+    #[inline]
+    pub fn dust_plane_arms(&self, r2: f64, r: f64, sd: f64, sm: f64) -> (f64, f64) {
+        // faixas de poeira na borda interna dos mesmos braços das estrelas
+        let arm = 1.0 + DUST_ARM_AMP * (sd - sm) / sm.max(ARM_FLOOR[3]);
         let hole = 1.0 - DUST_HOLE * (-r2 / (DUST_R_HOLE * DUST_R_HOLE)).exp();
         let disk = self.dust_a0 * (-(r - R0) / DUST_RD).exp() * hole * arm;
         let nuc = DUST_NUC_AV * (-r2 / (DUST_NUC_R * DUST_NUC_R)).exp();

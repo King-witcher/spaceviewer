@@ -3,6 +3,7 @@
 //!
 //! cargo run --release -p sv-galaxy --example unresolved --target-dir target/agent-galaxy [-- seções]
 //! Seções: table conserve dust sky fast groups (padrão: todas); probe (só se pedida);
+//! `galaxy <tag>` (só ela: estrutura espiral vista de fora, mapas de face das populações);
 //! `views <tag>` (só ela: vistas de fora e do Sol + mapa de face da poeira, `*_<tag>.png`).
 
 use std::f64::consts::{PI, TAU};
@@ -496,6 +497,189 @@ fn section_sky(g: &Galaxy, table: &[[f32; 4]]) {
     }
 }
 
+/// Braços de Reid et al. 2019 (ApJ 885, 131), Tabela 2: (nome, β mín, β máx, β_kink, R_kink kpc,
+/// ψ< (β < β_kink), ψ> (β > β_kink)), graus; β = azimute galactocêntrico, 0 na direção do Sol,
+/// crescendo no sentido da rotação. ln(R/R_kink) = −(β − β_kink)·tan ψ. R0 deles = 8.15 kpc.
+const REID19: [(&str, f64, f64, f64, f64, f64, f64); 7] = [
+    ("3-kpc", 15.0, 18.0, 15.0, 3.52, -4.2, -4.2),
+    ("Norma", 5.0, 54.0, 18.0, 4.46, -1.0, 19.5),
+    ("Sct-Cen", 0.0, 104.0, 23.0, 4.91, 14.1, 12.1),
+    ("Sgr-Car", 2.0, 97.0, 24.0, 6.04, 17.1, 1.0),
+    ("Local", -8.0, 34.0, 9.0, 8.26, 11.4, 11.4),
+    ("Perseus", -23.0, 115.0, 40.0, 8.87, 10.3, 8.7),
+    ("Outer", -16.0, 71.0, 18.0, 12.24, 3.0, 9.4),
+];
+
+/// Tom: asinh por canal máximo (preserva o matiz), branco = 1, `a` = compressão.
+fn tone(c: [f64; 3], a: f64) -> [u8; 3] {
+    let m = c[0].max(c[1]).max(c[2]);
+    if m <= 0.0 {
+        return [0; 3];
+    }
+    let k = (m * a).asinh() / a.asinh() / m;
+    [srgb(c[0] * k), srgb(c[1] * k), srgb(c[2] * k)]
+}
+
+/// Vistas da GALÁXIA (estrutura espiral): estrelas com V (extinta) ≤ m_lim desenhadas como pontos
+/// + luz não resolvida (laço rápido) com poeira, de fora a 30 kpc, de face e oblíqua; mapas de face
+/// da densidade de superfície das populações jovem e velha do modelo (o que a geração sorteia), e
+/// a jovem com os braços de Reid+2019 por cima. Arquivos `gal_<nome>_<tag>.png`.
+fn section_galaxy(g: &Galaxy, lut: &Lut, table: &[[f32; 4]], tag: &str) {
+    println!("\n== Galáxia vista de fora: estrelas + luz não resolvida, com poeira — tag '{tag}' ==");
+    let white_of = |mu: f64| {
+        let arcsec2 = (PI / 648_000.0f64).powi(2);
+        10f64.powf(-0.4 * (mu - M_SUN_V)) / (arcsec2 * 4.0 * PI * 100.0)
+    };
+    let m_lim = 14.0;
+    let obl = DVec3::new(0.0, -30000.0, 12000.0);
+    // (nome, câmera, direção, "cima" de referência, FOV horizontal, largura, altura, branco mag/arcsec²)
+    let views = [
+        ("faceon30", DVec3::new(0.0, 0.0, 30000.0), DVec3::NEG_Z, DVec3::X, 62.0f64, 900usize, 900usize, 21.0),
+        ("oblique30", obl, (-obl).normalize(), DVec3::Z, 60.0, 960, 540, 21.0),
+    ];
+    for (name, cam, f, upr, fov, w, h, white_mu) in views {
+        let t0 = Instant::now();
+        let white = white_of(white_mu);
+        let right = f.cross(upr).normalize();
+        let up = right.cross(f);
+        let tx = (fov.to_radians() * 0.5).tan();
+        let ty = tx * h as f64 / w as f64;
+        let mut px: Vec<[f64; 3]> = (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let nx = (x as f64 + 0.5) / w as f64 * 2.0 - 1.0;
+                let ny = 1.0 - (y as f64 + 0.5) / h as f64 * 2.0;
+                let d = (f + right * (nx * tx) + up * (ny * ty)).normalize();
+                g.unresolved_radiance_fast(cam, d, m_lim, true, table, 0.5, 1024, 0.5).0
+            })
+            .collect();
+        let t_unres = t0.elapsed().as_secs_f64();
+        // estrelas: extinção só no trecho dentro da laje |z| < 2.5 kpc (fora dela não há poeira)
+        let sel = g.select_chunks(cam, m_lim, f64::INFINITY, 3.0);
+        let pix_sr = (2.0 * tx / w as f64) * (2.0 * ty / h as f64);
+        let stars: Vec<(usize, [f64; 3])> = sel
+            .chunks
+            .par_iter()
+            .flat_map_iter(|k| {
+                g.generate_chunk(*k).into_iter().filter_map(|s| {
+                    let v = s.pos - cam;
+                    let dist = v.length();
+                    let m0 = sv_core::photometry::apparent_mag(s.abs_mag(), dist);
+                    if m0 > m_lim {
+                        return None;
+                    }
+                    let dz = f.dot(v);
+                    if dz <= 0.0 {
+                        return None;
+                    }
+                    let (sx, sy) = (right.dot(v) / dz / tx, up.dot(v) / dz / ty);
+                    if sx.abs() >= 1.0 || sy.abs() >= 1.0 {
+                        return None;
+                    }
+                    let zc = 2500.0;
+                    let (za, zb) = (cam.z, s.pos.z);
+                    let a = if (za.abs() > zc) && (zb.abs() > zc) && za * zb > 0.0 {
+                        0.0
+                    } else {
+                        let ta = if za.abs() > zc { ((za.signum() * zc - za) / (zb - za)).clamp(0.0, 1.0) } else { 0.0 };
+                        extinction_av(cam + v * ta, s.pos)
+                    };
+                    if m0 + a > m_lim {
+                        return None;
+                    }
+                    let flux = s.lum_v as f64 / (4.0 * PI * dist * dist) * 10f64.powf(-0.4 * a);
+                    let c = lut_color(lut, s.teff);
+                    let t: [f64; 3] = std::array::from_fn(|i| 10f64.powf(-0.4 * a * EXT_K_RGB[i]) / 10f64.powf(-0.4 * a));
+                    let (ix, iy) = (((sx + 1.0) * 0.5 * w as f64) as usize, ((1.0 - sy) * 0.5 * h as f64) as usize);
+                    Some((iy.min(h - 1) * w + ix.min(w - 1), std::array::from_fn(|i| flux * c[i] * t[i] / pix_sr)))
+                })
+            })
+            .collect();
+        let (mut l_st, mut l_un) = (0.0, 0.0);
+        for c in &px {
+            l_un += lum_y(*c) * pix_sr;
+        }
+        for (i, c) in &stars {
+            l_st += lum_y(*c) * pix_sr;
+            for k in 0..3 {
+                px[*i][k] += c[k];
+            }
+        }
+        let img: Vec<u8> = px.iter().flat_map(|c| tone([c[0] / white, c[1] / white, c[2] / white], 6.0)).collect();
+        println!(
+            "  {name}: {} estrelas V ≤ {m_lim} (luz {:.1}% do quadro) | não resolvida {:.1} s, total {:.1} s",
+            stars.len(),
+            100.0 * l_st / (l_st + l_un),
+            t_unres,
+            t0.elapsed().as_secs_f64()
+        );
+        save_png(&format!("gal_{name}_{tag}.png"), w, h, &img);
+    }
+    // Mapas de face da densidade de superfície (coluna) do modelo, ±16 kpc, Sol embaixo, l = 90° à
+    // esquerda (como os mapas publicados vistos do polo norte).
+    let n = 1000usize;
+    let r = 16000.0;
+    let m = sv_galaxy::model::model();
+    let cols: Vec<[f64; 4]> = (0..n * n)
+        .into_par_iter()
+        .map(|i| {
+            let (ix, iy) = (i % n, i / n);
+            let y = r - (ix as f64 + 0.5) / n as f64 * 2.0 * r;
+            let x = r - (iy as f64 + 0.5) / n as f64 * 2.0 * r;
+            let s = m.disk_surface(x, y);
+            std::array::from_fn(|p| 2.0 * s[p] * sv_galaxy::model::DISK_HZ[p])
+        })
+        .collect();
+    let to_px = |x: f64, y: f64| (((r - y) / (2.0 * r) * n as f64) as i64, ((r - x) / (2.0 * r) * n as f64) as i64);
+    let mark_sun = |img: &mut Vec<u8>| {
+        let (sx, sy) = to_px(SUN_POS.x, SUN_POS.y);
+        for d in -8i64..=8 {
+            if d.abs() < 3 {
+                continue;
+            }
+            for (x, y) in [(sx + d, sy), (sx, sy + d)] {
+                if x >= 0 && y >= 0 && (x as usize) < n && (y as usize) < n {
+                    let i = (y as usize * n + x as usize) * 3;
+                    img[i..i + 3].copy_from_slice(&[40, 255, 40]);
+                }
+            }
+        }
+    };
+    for (pop, name, dex) in [(0usize, "young", 2.5), (2usize, "old", 1.5)] {
+        let mut v: Vec<f64> = cols.iter().map(|c| c[pop]).collect();
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let top = sorted[sorted.len() * 999 / 1000];
+        for x in v.iter_mut() {
+            *x = ((*x / top).max(1e-12).log10() / dex + 1.0).clamp(0.0, 1.0);
+        }
+        let mut img: Vec<u8> = v.iter().flat_map(|&t| { let b = (t * 255.0) as u8; [b, b, b] }).collect();
+        mark_sun(&mut img);
+        save_png(&format!("gal_pop_{name}_{tag}.png"), n, n, &img);
+        if pop == 0 {
+            // os braços de Reid+2019 (trechos ajustados aos masers) por cima, em cores
+            let colors = [[255, 255, 0], [255, 80, 80], [80, 160, 255], [255, 160, 0], [80, 255, 80], [255, 80, 255], [0, 255, 255]];
+            for (k, arm) in REID19.iter().enumerate() {
+                let (_, b0, b1, bk, rk, pl, pg) = *arm;
+                let mut b = b0;
+                while b <= b1 {
+                    let psi: f64 = if b < bk { pl } else { pg };
+                    let rr = rk * 1000.0 * (-(b - bk).to_radians() * psi.to_radians().tan()).exp() * (sv_galaxy::model::R0 / 8150.0);
+                    let phi = PI - b.to_radians();
+                    let (sx, sy) = to_px(rr * phi.cos(), rr * phi.sin());
+                    if sx >= 0 && sy >= 0 && (sx as usize) < n && (sy as usize) < n {
+                        let i = (sy as usize * n + sx as usize) * 3;
+                        img[i..i + 3].copy_from_slice(&colors[k]);
+                    }
+                    b += 0.05;
+                }
+            }
+            save_png(&format!("gal_pop_young_reid19_{tag}.png"), n, n, &img);
+        }
+    }
+}
+
 /// Vistas em perspectiva da luz não resolvida COM poeira, pelo laço rápido (o mesmo do GLSL, passos
 /// finos), e o mapa de face da coluna de poeira: diagnóstico da textura do ruído da poeira.
 /// Arquivos `view_<nome>_<tag>.png` (tag = 2º argumento depois de `views`, p.ex. `before`).
@@ -734,6 +918,11 @@ fn main() {
     }
     if args.iter().any(|a| a == "probe") {
         section_probe(&g, &lut, &table);
+    }
+    if let Some(i) = args.iter().position(|a| a == "galaxy") {
+        let tag = args.get(i + 1).map(String::as_str).unwrap_or("now");
+        section_galaxy(&g, &lut, &table, tag);
+        return;
     }
     if let Some(i) = args.iter().position(|a| a == "views") {
         let tag = args.get(i + 1).map(String::as_str).unwrap_or("now");

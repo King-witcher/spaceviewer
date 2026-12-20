@@ -1,7 +1,74 @@
 //! HUD em egui: adaptador mínimo de entrada SDL3 → egui e o painel de informações/controles.
 
+use std::sync::Arc;
+
 use sv_render::egui;
 use sv_render::UiFrame;
+
+/// Fontes: Segoe UI (e Semibold, e Segoe UI Symbol para ☉ e afins) quando instaladas; senão as
+/// do egui. A família "semibold" sempre existe.
+fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+    let mut load = |key: &str, file: &str| -> bool {
+        match std::fs::read(dir.join(file)) {
+            Ok(d) => {
+                fonts.font_data.insert(key.to_owned(), Arc::new(FontData::from_owned(d)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let regular = load("segoe", "segoeui.ttf");
+    let semibold = load("segoe_sb", "seguisb.ttf");
+    let symbols = load("segoe_sym", "seguisym.ttf");
+    let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut prop = base.clone();
+    if regular {
+        prop.insert(0, "segoe".into());
+    }
+    let mut sb = base;
+    if semibold {
+        sb.insert(0, "segoe_sb".into());
+    } else if regular {
+        sb.insert(0, "segoe".into());
+    }
+    if symbols {
+        prop.push("segoe_sym".into());
+        sb.push("segoe_sym".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("segoe_sym".into());
+    }
+    fonts.families.insert(FontFamily::Proportional, prop);
+    fonts.families.insert(FontFamily::Name("semibold".into()), sb);
+    ctx.set_fonts(fonts);
+}
+
+/// Tema escuro, translúcido e com texto um pouco maior que o padrão.
+fn install_style(ctx: &egui::Context) {
+    use egui::{Color32, FontFamily, FontId, TextStyle};
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.visuals = egui::Visuals::dark();
+        s.visuals.window_fill = Color32::from_rgba_premultiplied(16, 18, 25, 235);
+        s.visuals.panel_fill = s.visuals.window_fill;
+        s.visuals.window_stroke = egui::Stroke::new(1.0, Color32::from_white_alpha(28));
+        s.visuals.window_corner_radius = 8.0.into();
+        s.visuals.override_text_color = Some(Color32::from_rgb(225, 228, 235));
+        s.visuals.selection.bg_fill = Color32::from_rgb(52, 92, 150);
+        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.window_margin = egui::Margin::same(12);
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+        ]
+        .into();
+    });
+}
 
 pub struct Hud {
     pub ctx: egui::Context,
@@ -12,7 +79,15 @@ pub struct Hud {
 
 impl Hud {
     pub fn new() -> Self {
-        Hud { ctx: egui::Context::default(), events: Vec::new(), pointer: egui::Pos2::ZERO, start: std::time::Instant::now() }
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        install_style(&ctx);
+        Hud { ctx, events: Vec::new(), pointer: egui::Pos2::ZERO, start: std::time::Instant::now() }
+    }
+
+    /// Segundos desde a criação (o relógio do egui).
+    pub fn time(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
     }
 
     /// O ponteiro está sobre um painel do egui (ou sendo usado por ele)?

@@ -4,31 +4,34 @@
 //! alvo HDR em ponto flutuante (luz linear, blending aditivo, sem depth buffer); estrelas de chunk
 //! num único buffer grande sub-alocado, desenhadas com um `vkCmdDrawIndirect` multi-draw por
 //! pipeline (dados por draw num SSBO indexado por `gl_DrawID`); lista "near" (disco + PSF, blend
-//! pré-multiplicado, de longe para perto); composição (tonemap, OETF sRGB, dither) + egui.
+//! pré-multiplicado, de longe para perto); composição (sensor linear com corte por canal no branco,
+//! OETF sRGB, dither) + egui.
+//!
+//! Unidades: a energia HDR tem o branco da tela = 1 (sem nível de saturação à parte: a exposição,
+//! [`FrameParams::exposure_scale`], já leva a energia física a essa escala).
 //!
 //! Roteamento de cada [`StarDraw`] (decidido na CPU, por draw, com um limite superior do rastro
 //! em pixels calculado a partir da rotação da câmera no obturador e de `|Δoffset| / min_dist`):
 //!
-//! | rastro máximo                         | estrelas pequenas            | prefixo brilhante (`bright_count`) |
+//! | rastro máximo                         | estrelas fracas              | prefixo brilhante (`bright_count`) |
 //! |---------------------------------------|------------------------------|------------------------------------|
 //! | < 0,5 px (ou motion blur desligado)   | pipeline de PONTOS (estático, no meio do obturador) | PASSE BRILHANTE |
-//! | ≤ `Tuning::trail_point_max_px`        | PONTOS-COM-RASTRO (ponto quadrado cobrindo o rastro, kernel com rastro) | PASSE BRILHANTE |
+//! | ≤ `Tuning::trail_point_max_px`        | PONTOS-COM-RASTRO (ponto quadrado cobrindo o rastro) | PASSE BRILHANTE |
 //! | maior                                 | QUADS orientados (draw inteiro) | PASSE BRILHANTE                  |
 //!
-//! A classificação "vai ao passe brilhante?" (`needs_bright`: não cabe num ponto, recebe a PSF do
-//! instrumento ou foi comprimida) é a mesma função GLSL (`shaders/common.glsl`, `precise`) em todos os
-//! vertex shaders de chunks: pontos e quads recusam as do prefixo, o passe brilhante (núcleo do
-//! [`Kernel`] + PSF do [`Instrument`], `shaders/fx.glsl`) as aceita. Uma estrela fora do prefixo
-//! continua sendo desenhada como ponto (ponto de até `pointSizeRange` px, só o núcleo), então um
-//! `bright_count` subestimado custa aparência e desempenho, nunca energia.
+//! A classificação "vai ao passe brilhante?" (`needs_bright`: não cabe num ponto ou recebe a PSF
+//! do instrumento, canal mais forte > E0 = `Tuning::fx_start`) é a mesma função GLSL
+//! (`shaders/common.glsl`, `precise`) em todos os vertex shaders de chunks: pontos e quads recusam
+//! as do prefixo, o passe brilhante (PSF do [`Instrument`], `shaders/psf.glsl` e `shaders/fx.glsl`)
+//! as aceita. Uma estrela fora do prefixo continua sendo desenhada como ponto (só o núcleo), então
+//! um `bright_count` subestimado custa aparência, nunca energia.
 //!
-//! Kernel ([`Kernel`], escolhido por quadro em [`FrameParams::kernel`]): cada shader de estrelas é
-//! compilado nas duas formas (`build.rs`: sem define = Compact, `-DSV_GAUSSIAN` = Gaussian) e os
-//! dois conjuntos de pipelines existem sempre; trocar de kernel não recria nada. Todo o kernel
-//! mora em `shaders/common.glsl` atrás de uma interface única (`static_kernel`/`trail_kernel` no
-//! vertex shader, `static_eval`/`trail_eval` no fragment shader) que recebe a energia RGB total da
-//! estrela, calculada num único lugar (`star_energy`): um termo extra de energia por estrela
-//! entra ali, sem tocar nos kernels.
+//! Núcleo das estrelas fracas (`shaders/common.glsl`): o regime fraco da PSF do instrumento, de
+//! forma fixa — splat bilinear 2×2 sem rastro, faixa de 1 px amostrada por área com rastro —,
+//! atrás de uma interface única (`static_kernel`/`trail_kernel` no vertex shader,
+//! `static_eval`/`trail_eval` no fragment shader) que recebe a energia RGB total da estrela,
+//! calculada num único lugar (`star_energy`). Entre E0 e 4·E0 o passe brilhante mistura esse núcleo
+//! com a PSF física, para a passagem ser contínua.
 //!
 //! Uploads: `alloc_stars` copia os dados para um anel de staging persistentemente mapeado e a
 //! cópia para o buffer grande é gravada no command buffer do próximo `render` (sem stall). Se o
@@ -39,6 +42,7 @@
 //! instância e um closure que cria a surface.
 
 mod gpu;
+mod eye;
 mod psf;
 pub mod ranges;
 mod sky;
@@ -72,52 +76,18 @@ pub enum HdrFormat {
     Rgba16F,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tonemap {
-    /// Corte por canal em 1.0, como um sensor real.
-    Clip,
-    /// Divide pelo maior canal quando passa de 1.0 (preserva o matiz).
-    HuePreserve,
-}
-
-/// Forma do kernel das estrelas (escolhida por quadro; os pipelines dos dois modos existem sempre).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kernel {
-    /// "Enchimento compacto": por canal, a energia ocupa o mínimo de pixels sem passar de S —
-    /// splat bilinear 2×2 enquanto couber, depois quadrado/disco uniforme em S com borda de 1 px.
-    Compact,
-    /// Perfil suave: gaussiana truncada (σ constante); saturada, platô em S + flanco gaussiano.
-    Gaussian,
-}
-
-/// PSF do instrumento no passe brilhante (só o prefixo brilhante dos chunks e a lista near; ver
-/// `shaders/fx.glsl`). Em todos os modos a energia de cada canal se conserva; a parte que vai para
-/// raios/brilho difuso cresce só com o excesso sobre a saturação (`Tuning::fx_start`), então o
-/// núcleo continua o do [`Kernel`].
+/// PSF física do instrumento, num sensor linear que só a tela recorta no branco. Abaixo de E0
+/// (`Tuning::fx_start`) a estrela é o núcleo fraco (splat 2×2 / faixa de 1 px); acima, o passe
+/// brilhante desenha a PSF do instrumento (misturada ao núcleo entre E0 e 4·E0). A energia de cada
+/// canal se conserva nos dois modos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instrument {
-    /// Só o núcleo do kernel (comportamento anterior).
-    Compact,
-    /// Câmera/telescópio: 4 picos de difração em cruz "+" presos aos eixos da câmera (cauda 1/r²,
-    /// mais longos no vermelho) + halo fraco tipo Airy. Padrão.
+    /// Telescópio tipo HST (`src/psf.rs`, `shaders/psf.glsl`): difração da pupila com aranha (picos
+    /// em "X" presos aos eixos da câmera), asas de Airy e halo de espalhamento. Padrão.
     Telescope,
-    /// Olho: coroa ciliar (agulhas radiais finas, fixas por estrela e presas à tela) + anel
-    /// lenticular colorido (raio ∝ λ), segundo o modelo de ofuscamento de Spencer et al. (1995).
+    /// Olho (`src/eye.rs`, `shaders/fx.glsl`): função de ofuscamento da CIE + coroa ciliar (agulhas
+    /// radiais finas, fixas por estrela e presas à tela) + anel lenticular colorido (raio ∝ λ).
     Eye,
-}
-
-/// Compressão de faixa dinâmica das estrelas muito brilhantes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Compression {
-    /// Energia física (padrão).
-    Faithful,
-    /// Só no passe brilhante, com joelho K = `FrameParams::compression_knee`·S (canal mais forte; a
-    /// cor não muda). A divisão núcleo / raios / difuso usa a energia FÍSICA; o núcleo é comprimido
-    /// por C1(E) = K·(1 + ln(E/K)) e cada efeito por C2(E) = K·(1 + ln(E/K)/2)² (mais suave), então
-    /// uma estrela muito brilhante vira um núcleo pequeno com raios longos cujo comprimento cresce
-    /// com ln E. Não conserva energia; é determinística e monótona em E. Ver
-    /// [`RenderStats::compressed_stars`] e `shaders/fx.glsl`.
-    Compressed,
 }
 
 #[derive(Clone, Debug)]
@@ -177,17 +147,11 @@ pub struct FrameParams {
     /// Idem na abertura (t − dt/2).
     pub view_open: Mat3,
     pub fov_y: f32,
-    /// `photometry::exposure_scale(m_white)`.
+    /// `photometry::exposure_scale(m_white)`: energia física → energia HDR, em que 1 = o branco da
+    /// tela (uma estrela de magnitude `m_white` deposita energia 1).
     pub exposure_scale: f32,
-    /// σ₀ da PSF em pixels (≈ 0.6); o renderer soma 1/12 à variância.
-    pub psf_sigma_px: f32,
-    /// S: valor máximo de um pixel de estrela isolada, por canal (≈ 1). Acima disso a energia
-    /// transborda para os pixels vizinhos conforme o [`Kernel`].
-    pub saturation_level: f32,
     pub motion_blur: bool,
-    pub tonemap: Tonemap,
     pub dither: bool,
-    pub kernel: Kernel,
     /// Posição da câmera no fechamento do obturador (mundo, pc; f64 no app). Origem dos mapas do
     /// céu (extinção e luz não resolvida).
     pub camera_pos: DVec3,
@@ -206,12 +170,11 @@ pub struct FrameParams {
     /// Escala do passo da integração da luz não resolvida (1 = padrão do sv-galaxy; 0.5 = o
     /// dobro de passos, recomendado com poeira).
     pub unresolved_step_scale: f32,
-    /// PSF do instrumento no passe brilhante (padrão: [`Instrument::Telescope`]).
+    /// PSF do instrumento (padrão: [`Instrument::Telescope`]).
     pub instrument: Instrument,
-    /// Padrão: [`Compression::Faithful`].
-    pub compression: Compression,
-    /// Joelho da compressão, em unidades de `saturation_level` (energia do canal mais forte).
-    pub compression_knee: f32,
+    /// Mede o histograma de luminância deste quadro (RenderStats::meter, para a exposição
+    /// automática; custo ~0.01 ms).
+    pub meter: bool,
 }
 
 /// Energia V de corte para `m_lim`: `exposure_scale · irradiance_from_apparent_mag(m_lim)`.
@@ -221,7 +184,7 @@ pub fn cut_energy_v(exposure_scale: f32, m_lim: f32) -> f32 {
 
 impl Default for FrameParams {
     /// Câmera no Sol olhando para −Z, m_branco = 3, m_lim = 12, sem poeira e sem luz não
-    /// resolvida, kernel Compact, instrumento Telescope, sem compressão (joelho 64·S).
+    /// resolvida, instrumento Telescope.
     fn default() -> Self {
         let exposure_scale = sv_core::photometry::exposure_scale(3.0) as f32;
         FrameParams {
@@ -229,12 +192,8 @@ impl Default for FrameParams {
             view_open: Mat3::IDENTITY,
             fov_y: 60f32.to_radians(),
             exposure_scale,
-            psf_sigma_px: 0.6,
-            saturation_level: 1.0,
             motion_blur: false,
-            tonemap: Tonemap::Clip,
             dither: true,
-            kernel: Kernel::Compact,
             camera_pos: sv_core::frame::SUN_POS,
             m_lim: 12.0,
             e_cut_v: cut_energy_v(exposure_scale, 12.0),
@@ -242,8 +201,7 @@ impl Default for FrameParams {
             unresolved: false,
             unresolved_step_scale: 0.5,
             instrument: Instrument::Telescope,
-            compression: Compression::Faithful,
-            compression_knee: 64.0,
+            meter: true,
         }
     }
 }
@@ -254,24 +212,12 @@ pub struct UiFrame {
     pub pixels_per_point: f32,
 }
 
-/// Ajustes finos do kernel e do renderer (valores padrão = DESIGN.md).
+/// Ajustes finos do renderer (valores padrão = DESIGN.md). Energias em unidades do branco da tela.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tuning {
-    /// Kernel::Gaussian — `cut`: a gaussiana é truncada onde cairia abaixo disto.
-    pub kernel_cut: f32,
-    /// Kernel::Gaussian — abaixo disto: splat bilinear 2×2 puro.
-    pub bilinear_lo: f32,
-    /// Kernel::Gaussian — acima disto: gaussiana pura. Entre os dois: mistura linear.
-    pub bilinear_hi: f32,
-    /// Kernel::Compact — lado (px) do quadrado saturado em que ele começa a virar disco.
-    pub compact_square_px: f32,
-    /// Kernel::Compact — lado (px) a partir do qual a estrela saturada é só disco.
-    pub compact_disc_px: f32,
-    /// `R_POINT_MAX`: lado (px) acima do qual a estrela vai para o pipeline de quads.
+    /// `R_POINT_MAX`: lado (px) acima do qual a estrela não cabe num ponto (vai para o passe
+    /// brilhante); também limita os pontos-com-rastro.
     pub point_max_px: f32,
-    /// Kernel::Gaussian — piso (px) do alcance do flanco gaussiano com rastro: nunca menor que o
-    /// da mesma estrela sem rastro, até este valor.
-    pub trail_min_radius_px: f32,
     /// Draws cujo rastro máximo (px) não passa disto vão para o pipeline de PONTOS-com-rastro
     /// (1 vértice por estrela, quadrado que cobre o rastro); acima, para os quads orientados.
     /// 0 desliga os pontos-com-rastro.
@@ -294,6 +240,10 @@ pub struct Tuning {
     /// Luz não resolvida: teto de F (a resolução cresce com a distância da câmera ao disco, F ∝ d_ref
     /// além de 16 kpc, para a galáxia vista de fora não ficar borrada; 2048 = 2×200 MB a 100 kpc).
     pub unresolved_res_max: u32,
+    /// Luz não resolvida: lado do texel do mapa de detalhe alinhado à vista, em pixels da tela (0 =
+    /// desligado). Ele é montado quando o texel do cubemap (~2/F rad) passa disso, e cobre a tela
+    /// com 20% de margem por eixo (2 × W·H·1.44/px² texels RGBA16F: ~85 MB a 2560×1440 com 1 px).
+    pub unresolved_patch_px: f32,
     /// Luz não resolvida: teto de passos por raio (`max_steps` de `gm_unresolved_radiance`).
     pub unresolved_max_steps: u32,
     /// Mínimo de quadros por montagem dos mapas do céu (a montagem é dividida em faixas de linhas;
@@ -308,16 +258,15 @@ pub struct Tuning {
     /// Orçamento de GPU (ms por quadro) das montagens não urgentes do campo de extinção + cubemap
     /// (custo por linha estimado pelos timestamps). Montagens urgentes ignoram o orçamento.
     pub sky_budget_ms: f32,
-    /// Passe brilhante: E0 = `fx_start`·S (E = canal mais forte). Olho (`shaders/fx.glsl`): fração
-    /// dos efeitos = `fração · max(0, 1 − E0/E)`. Telescópio (`shaders/psf.glsl`): a PSF entra em
-    /// E0 e se mistura com o kernel compacto até 4·E0.
+    /// Passe brilhante: E0 = `fx_start` (E = canal mais forte; 1 = branco). Acima de E0 a estrela
+    /// recebe a PSF do instrumento, misturada ao núcleo fraco até 4·E0. Olho (`shaders/fx.glsl`):
+    /// fração de agulhas/anel = `fração · max(0, 1 − E0/E)`.
     pub fx_start: f32,
-    /// Olho: truncamento das agulhas/anel onde o pixel cairia abaixo de `fx_cut`·S (renormalizado).
+    /// Olho: truncamento das agulhas/anel onde o pixel cairia abaixo de `fx_cut` (renormalizado).
     pub fx_cut: f32,
-    /// Visibilidade: um efeito cujo pixel mais claro fica abaixo de `fx_visible`·S não é desenhado
-    /// (a energia fica no núcleo). Olho: a estrela só entra no passe brilhante quando algum efeito
-    /// fica visível. Telescópio: também é o truncamento dos anéis/picos/halo da PSF (a energia
-    /// truncada volta ao centro, a soma no sensor continua exata).
+    /// Visibilidade: um efeito cujo pixel mais claro fica abaixo de `fx_visible` não é desenhado
+    /// (a energia fica no núcleo). Telescópio: também é o truncamento dos anéis/picos/halo da PSF
+    /// (a energia truncada volta ao centro, a soma no sensor continua exata).
     pub fx_visible: f32,
     /// Alcance máximo (px) de raios e halo.
     pub fx_max_px: f32,
@@ -341,18 +290,16 @@ pub struct Tuning {
     pub eye_ring_deg: f32,
     /// Olho: largura (σ) do anel relativa ao raio.
     pub eye_ring_width: f32,
+    /// Olho: idade (anos) na função de ofuscamento da CIE (src/eye.rs).
+    pub eye_age_years: f32,
+    /// Olho: pigmentação na função de ofuscamento da CIE (0 olhos muito escuros, 0.5 castanhos, 1 claros).
+    pub eye_pigment: f32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Tuning {
-            kernel_cut: 2e-5,
-            bilinear_lo: 5e-4,
-            bilinear_hi: 2e-3,
-            compact_square_px: 2.0,
-            compact_disc_px: 4.0,
             point_max_px: 32.0,
-            trail_min_radius_px: 2.0,
             trail_point_max_px: 12.0,
             limb_darkening: 0.6,
             force_quads: false,
@@ -362,6 +309,7 @@ impl Default for Tuning {
             ext_field_substeps: 1,
             unresolved_res: 256,
             unresolved_res_max: 2048,
+            unresolved_patch_px: 1.0,
             sky_budget_ms: 1.0,
             unresolved_max_steps: 512,
             sky_update_frames: 8,
@@ -375,11 +323,13 @@ impl Default for Tuning {
             psf_spike_angle_deg: 45.0,
             psf_halo_fraction: 0.06,
             eye_corona_fraction: 0.15,
-            eye_needles: 16,
+            eye_needles: 64,
             eye_r0_deg: 0.02,
-            eye_ring_fraction: 0.03,
+            eye_ring_fraction: 0.006,
             eye_ring_deg: 3.0,
             eye_ring_width: 0.12,
+            eye_age_years: 25.0,
+            eye_pigment: 0.5,
         }
     }
 }
@@ -401,6 +351,7 @@ impl Tuning {
             accum_max: self.unresolved_accum_max,
             move_frac: self.sky_move_frac,
             budget_ms: self.sky_budget_ms,
+            patch_px: self.unresolved_patch_px,
         }
     }
 }
@@ -423,11 +374,16 @@ pub struct RenderStats {
     pub gpu_composite_ms: f32,
     /// Montagem (parcial) do campo de extinção neste quadro.
     pub gpu_ext_field_ms: f32,
-    /// Montagem (parcial) do cubemap da luz não resolvida neste quadro.
+    /// Montagem (parcial) do cubemap e do mapa de detalhe da luz não resolvida neste quadro.
     pub gpu_unresolved_build_ms: f32,
     /// Passe de tela cheia da luz não resolvida (inclui a barreira/limpeza do alvo HDR).
     pub gpu_unresolved_draw_ms: f32,
     pub gpu_total_ms: f32,
+    /// Medidor de luminância (lum_meter.comp).
+    pub gpu_meter_ms: f32,
+    /// Resultado mais novo já concluído do medidor de luminância (alguns quadros atrás; nunca
+    /// espera a GPU). None até o primeiro ficar pronto ou com `FrameParams::meter` desligado desde o início.
+    pub meter: Option<LumMeter>,
     /// Linhas dos mapas montadas no último quadro (campo: de N + 2; cubemap: de 6F).
     pub ext_field_rows: u32,
     pub unresolved_rows: u32,
@@ -439,12 +395,16 @@ pub struct RenderStats {
     /// Idade do cubemap de luz não resolvida em uso: quadros e ms desde o congelamento da câmera.
     pub unresolved_age_frames: u64,
     pub unresolved_age_ms: f32,
-    /// Montagens acumuladas no cubemap em uso.
+    /// Montagens acumuladas na luz não resolvida em uso (o menor entre o cubemap e o mapa de detalhe).
     pub unresolved_accum: u32,
     /// Memória dos mapas do céu (campo ×2, cubemap ×2, tabela).
     pub sky_bytes: u64,
     /// Lado F atual do cubemap da luz não resolvida (adaptativo, ver Tuning::unresolved_res_max).
     pub unresolved_res_now: u32,
+    /// Texels (W, H) do mapa de detalhe desenhado ([0, 0] = só o cubemap) e blocos 8×8 dele montados
+    /// no último quadro.
+    pub unresolved_patch_now: [u32; 2],
+    pub unresolved_patch_tiles: u32,
     /// Tempo de CPU do último `render` (ms), incluindo a espera pelo quadro N−2 e o present.
     pub cpu_render_ms: f32,
     pub point_draws: u32,
@@ -457,10 +417,6 @@ pub struct RenderStats {
     /// Estrelas que o passe brilhante de fato desenhou (aceitas pela seleção) no quadro concluído mais
     /// recente (2 quadros atrás).
     pub bright_drawn: u32,
-    /// Estrelas desenhadas com a energia comprimida ([`Compression::Compressed`]) no quadro concluído
-    /// mais recente (2 quadros atrás; passe brilhante + near, estrelas com o centro na tela). 0 com
-    /// [`Compression::Faithful`]: o HUD pode mostrar "comprimido" quando > 0.
-    pub compressed_stars: u32,
     /// Draws pulados porque o range ainda não tinha sido enviado.
     pub skipped_draws: u32,
     /// Estrelas (vértices) submetidas ao pipeline de pontos.
@@ -483,6 +439,27 @@ pub struct RenderStats {
     pub gpu_memory_bytes: u64,
 }
 
+/// Faixa (log2 da luminância, 1 = branco) do histograma do medidor de luminância.
+pub const LUM_METER_LOG2_MIN: f32 = -24.0;
+pub const LUM_METER_LOG2_MAX: f32 = 16.0;
+
+/// Medidor de luminância para a exposição automática (`shaders/lum_meter.comp`): histograma com peso
+/// central de log2(Y) do alvo HDR (linear, depois da exposição e antes do recorte; 1 = branco),
+/// Y = luminância Rec.709. Uma amostra a cada 4 px em x e em y; cada uma soma round(16·w) ao seu bin,
+/// w = 1 + 3·exp(−r²/(2·0.25²)), r = distância ao centro da tela / meia-diagonal (centro pesa 4×,
+/// canto 1×). Bin k cobre [log2_min + k·Δ, log2_min + (k + 1)·Δ), Δ = (log2_max − log2_min)/64.
+/// Depende só do alvo HDR: mudar `exposure_scale` não reconstrói nenhum mapa do céu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LumMeter {
+    pub bins: [u32; 64],
+    /// Borda inferior do bin 0; pixels abaixo (e Y ≤ 0) caem no bin 0.
+    pub log2_min: f32,
+    /// Borda superior do bin 63; pixels acima caem no bin 63.
+    pub log2_max: f32,
+    /// Índice do quadro (`RenderStats::frame`) em que o histograma foi medido.
+    pub frame: u64,
+}
+
 /// Conteúdo do alvo HDR (RGBA f32, linhas de cima para baixo). O canal alfa não tem significado.
 pub struct HdrImage {
     pub width: u32,
@@ -498,10 +475,25 @@ const FRAMES: usize = 2;
 const SWAP_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 /// Timestamps: 0 início, 1 uploads, 7 campo de extinção, 8 luz não resolvida (compute),
 /// 9 luz não resolvida (tela cheia), 2 pontos, 6 pontos-com-rastro, 3 quads, 10 passe brilhante,
-/// 4 near, 5 composição; 11–12 seleção do passe brilhante (compute, entre 8 e 9).
-const QUERY_COUNT: u32 = 13;
+/// 4 near, 5 composição; 11–12 seleção do passe brilhante (compute, entre 8 e 9); 13–14 medidor de
+/// luminância (entre 4 e a composição).
+const QUERY_COUNT: u32 = 15;
 const STAGING_BYTES: u64 = 64 << 20;
 const STAR_BYTES: u64 = std::mem::size_of::<GpuStar>() as u64;
+
+/// Passo (px) das amostras do medidor de luminância em x e em y.
+const METER_STEP: u32 = 4;
+/// Amostras por invocação em x e em y (SAMPLES de lum_meter.comp).
+const METER_SAMPLES: u32 = 4;
+
+/// Push constants de lum_meter.comp.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeterPush {
+    lo: f32,
+    hi: f32,
+    step: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -512,13 +504,13 @@ struct FrameUbo {
     proj: [f32; 4],
     inv_half: [f32; 4],
     photo: [f32; 4],
-    kern: [f32; 4],
     near: [f32; 4],
-    comp: [f32; 4],
     sky: [[f32; 4]; 3],
     fx: [[f32; 4]; 4],
-    psf: [[f32; 4]; 6],
-    psf_tab: [[f32; 4]; 4 * psf::PSF_TAB],
+    psf: [[f32; 4]; 7],
+    psf_tab: [[f32; 4]; psf::PSF_TABLES * psf::PSF_TAB],
+    eye: [[f32; 4]; 2],
+    eye_tab: [[f32; 4]; eye::EYE_TAB],
     lut: [[f32; 4]; 256],
 }
 
@@ -559,7 +551,7 @@ struct FrameSlot {
     query_pool: vk::QueryPool,
     queries_valid: bool,
     /// Linhas de montagem (campo, cubemap) gravadas neste slot (para o custo por linha).
-    sky_rows: (u32, u32),
+    sky_work: [u32; 3],
     set: vk::DescriptorSet,
     ubo: Buffer,
     draw_capacity: u32,
@@ -575,13 +567,16 @@ struct FrameSlot {
     /// Lista compacta (estrela, draw) das estrelas aceitas pela seleção (memória da GPU).
     bright_list: Buffer,
     bright_list_capacity: u32,
-    /// Contador de estrelas comprimidas (escrito pelos fragment shaders, lido em collect_slot).
-    fx_counter: Buffer,
     near_capacity: u32,
     near: Buffer,
     /// Cabeça do anel de staging quando este slot foi submetido (vira a cauda quando concluir).
     staging_head: u64,
     egui_free: Vec<egui::TextureId>,
+    /// Histograma do medidor de luminância (LumMeter, legível pela CPU), o set dele e o quadro
+    /// medido (None = não medido neste slot).
+    meter: Buffer,
+    meter_set: vk::DescriptorSet,
+    meter_frame: Option<u64>,
 }
 
 struct Targets {
@@ -615,21 +610,25 @@ pub struct Renderer {
     comp_set_layout: vk::DescriptorSetLayout,
     star_layout: vk::PipelineLayout,
     comp_layout: vk::PipelineLayout,
-    /// Pipelines de estrelas por kernel: [Compact, Gaussian].
-    point_pipeline: [vk::Pipeline; 2],
-    trail_pipeline: [vk::Pipeline; 2],
-    quad_pipeline: [vk::Pipeline; 2],
-    bright_pipeline: [vk::Pipeline; 2],
+    point_pipeline: vk::Pipeline,
+    trail_pipeline: vk::Pipeline,
+    quad_pipeline: vk::Pipeline,
+    bright_pipeline: vk::Pipeline,
     /// Seleção do passe brilhante (compute, star_bright_cull.comp).
-    bright_cull_pipeline: [vk::Pipeline; 2],
-    near_pipeline: [vk::Pipeline; 2],
+    bright_cull_pipeline: vk::Pipeline,
+    near_pipeline: vk::Pipeline,
     comp_pipeline: vk::Pipeline,
+    meter_set_layout: vk::DescriptorSetLayout,
+    meter_layout: vk::PipelineLayout,
+    meter_pipeline: vk::Pipeline,
     comp_set: vk::DescriptorSet,
     sampler: vk::Sampler,
     /// PSF do modo telescópio (CPU) e a textura dela (binding 9, filtro linear).
     psf: psf::Psf,
     psf_image: Image,
     psf_sampler: vk::Sampler,
+    /// PSF do olho do último quadro e a chave (focal, alcance, idade, pigmentação): só muda com o FOV.
+    eye_cache: ((f32, f32, f32, f32), eye::EyeUbo),
     egui: Option<EguiRenderer>,
 
     targets: Targets,
@@ -678,22 +677,6 @@ macro_rules! shader {
     };
 }
 
-/// As duas variantes de um shader de estrelas: [Compact, Gaussian] (ver build.rs).
-macro_rules! star_shader {
-    ($name:literal) => {
-        [
-            &include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))[..],
-            &include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".gauss.spv"))[..],
-        ]
-    };
-}
-
-/// erf (Abramowitz & Stegun 7.1.26, erro < 1.5e-7), x ≥ 0.
-fn erf_approx(x: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp()
-}
-
 /// `sky_hash` de shaders/sky.glsl.
 fn sky_hash(v: u32) -> u32 {
     let s = v.wrapping_mul(747796405).wrapping_add(2891336453);
@@ -709,24 +692,6 @@ fn eye_weight_sum(half_n: u32) -> f32 {
             0.15 + 1.85 * u * u * u
         })
         .sum()
-}
-
-/// (N, c) do anel do modo olho no canal azul: a mesma conta de `fx_ring_shape` (fx.glsl).
-fn ring_norm_blue(glow: f32, ring_w: f32, max_px: f32) -> (f32, f32) {
-    use std::f32::consts::PI;
-    const K: f32 = 3.5;
-    let erf = |x: f32| if x < 0.0 { -erf_approx(-x) } else { erf_approx(x) };
-    let r = (glow * (464.3 / 549.1)).min(max_px);
-    let sg = (ring_w * r).max(1.5);
-    let c = (-0.5 * K * K).exp();
-    let r1 = (r - K * sg).max(0.0);
-    let r2 = r + K * sg;
-    let i2s = 1.0 / (2.0 * sg * sg);
-    let g1 = (-(r1 - r) * (r1 - r) * i2s).exp();
-    let g2 = (-(r2 - r) * (r2 - r) * i2s).exp();
-    let erfd = erf((r2 - r) / (sg * std::f32::consts::SQRT_2)) - erf((r1 - r) / (sg * std::f32::consts::SQRT_2));
-    let n = 2.0 * PI * (sg * sg * (g1 - g2) + r * sg * 1.253_314_1 * erfd) - c * PI * (r2 * r2 - r1 * r1);
-    (n, c)
 }
 
 fn mat3_cols(m: &Mat3) -> [[f32; 4]; 3] {
@@ -792,12 +757,6 @@ impl Renderer {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE),
-                // Contador de estrelas comprimidas.
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(5)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
                 // Buffer grande de estrelas (seleção e VS do passe brilhante).
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(6)
@@ -831,7 +790,7 @@ impl Renderer {
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE)];
             let comp_set_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&comp_bindings),
                 None,
@@ -842,7 +801,7 @@ impl Renderer {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 1 + FRAMES as u32 },
             ];
             let desc_pool = d.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default().max_sets(FRAMES as u32 + 1).pool_sizes(&pool_sizes),
+                &vk::DescriptorPoolCreateInfo::default().max_sets(2 * FRAMES as u32 + 1).pool_sizes(&pool_sizes),
                 None,
             )?;
             let star_layouts = [star_set_layout];
@@ -852,12 +811,30 @@ impl Renderer {
             let star_layout =
                 d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&star_pl_sets), None)?;
             let comp_layouts = [comp_set_layout];
-            let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 12 }];
+            let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 8 }];
             let comp_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&comp_layouts).push_constant_ranges(&push),
                 None,
             )?;
 
+            // Medidor de luminância (lum_meter.comp): set 0 = alvo HDR (o mesmo da composição),
+            // set 1 = histograma do slot.
+            let meter_bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+            let meter_set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&meter_bindings),
+                None,
+            )?;
+            let meter_sets_layout = [comp_set_layout, meter_set_layout];
+            let meter_push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 12 }];
+            let meter_layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&meter_sets_layout).push_constant_ranges(&meter_push),
+                None,
+            )?;
+            let meter_pipeline = gpu.create_compute_pipeline(meter_layout, shader!("lum_meter.comp"))?;
             // Pipelines.
             let star_attrs = [
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
@@ -867,91 +844,69 @@ impl Renderer {
             let additive = Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE));
             let per_vertex = [vk::VertexInputBindingDescription { binding: 0, stride: 16, input_rate: vk::VertexInputRate::VERTEX }];
             let per_instance = [vk::VertexInputBindingDescription { binding: 0, stride: 16, input_rate: vk::VertexInputRate::INSTANCE }];
-            let mut point_pipeline = [vk::Pipeline::null(); 2];
-            let mut trail_pipeline = [vk::Pipeline::null(); 2];
-            let mut quad_pipeline = [vk::Pipeline::null(); 2];
-            let mut near_pipeline = [vk::Pipeline::null(); 2];
-            let point_vs = star_shader!("star_point.vert");
-            let point_fs = star_shader!("star_point.frag");
-            let trail_vs = star_shader!("star_trail.vert");
-            let quad_vs = star_shader!("star_quad.vert");
-            let quad_fs = star_shader!("star_quad.frag");
-            let near_vs = star_shader!("near.vert");
-            let near_fs = star_shader!("near.frag");
-            let bright_vs = star_shader!("star_bright.vert");
-            let bright_fs = star_shader!("star_bright.frag");
-            let bright_cs = star_shader!("star_bright_cull.comp");
-            let mut bright_pipeline = [vk::Pipeline::null(); 2];
-            let mut bright_cull_pipeline = [vk::Pipeline::null(); 2];
-            for k in 0..2 {
-                bright_cull_pipeline[k] = gpu.create_compute_pipeline(star_layout, bright_cs[k])?;
-                // Sem atributos de vértice: o VS lê a estrela da lista compacta.
-                bright_pipeline[k] = gpu.create_pipeline(
-                    star_layout,
-                    bright_vs[k],
-                    bright_fs[k],
-                    &[],
-                    &[],
-                    vk::PrimitiveTopology::TRIANGLE_LIST,
-                    additive,
-                    rgb,
-                    hdr_vk_format,
-                )?;
-            }
-            for k in 0..2 {
-                point_pipeline[k] = gpu.create_pipeline(
-                    star_layout,
-                    point_vs[k],
-                    point_fs[k],
-                    &per_vertex,
-                    &star_attrs,
-                    vk::PrimitiveTopology::POINT_LIST,
-                    additive,
-                    rgb,
-                    hdr_vk_format,
-                )?;
-                trail_pipeline[k] = gpu.create_pipeline(
-                    star_layout,
-                    trail_vs[k],
-                    quad_fs[k],
-                    &per_vertex,
-                    &star_attrs,
-                    vk::PrimitiveTopology::POINT_LIST,
-                    additive,
-                    rgb,
-                    hdr_vk_format,
-                )?;
-                quad_pipeline[k] = gpu.create_pipeline(
-                    star_layout,
-                    quad_vs[k],
-                    quad_fs[k],
-                    &per_instance,
-                    &star_attrs,
-                    vk::PrimitiveTopology::TRIANGLE_STRIP,
-                    additive,
-                    rgb,
-                    hdr_vk_format,
-                )?;
-            }
+            let bright_cull_pipeline = gpu.create_compute_pipeline(star_layout, shader!("star_bright_cull.comp"))?;
+            // Sem atributos de vértice: o VS lê a estrela da lista compacta.
+            let bright_pipeline = gpu.create_pipeline(
+                star_layout,
+                shader!("star_bright.vert"),
+                shader!("star_bright.frag"),
+                &[],
+                &[],
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                additive,
+                rgb,
+                hdr_vk_format,
+            )?;
+            let point_pipeline = gpu.create_pipeline(
+                star_layout,
+                shader!("star_point.vert"),
+                shader!("star_point.frag"),
+                &per_vertex,
+                &star_attrs,
+                vk::PrimitiveTopology::POINT_LIST,
+                additive,
+                rgb,
+                hdr_vk_format,
+            )?;
+            let trail_pipeline = gpu.create_pipeline(
+                star_layout,
+                shader!("star_trail.vert"),
+                shader!("star_quad.frag"),
+                &per_vertex,
+                &star_attrs,
+                vk::PrimitiveTopology::POINT_LIST,
+                additive,
+                rgb,
+                hdr_vk_format,
+            )?;
+            let quad_pipeline = gpu.create_pipeline(
+                star_layout,
+                shader!("star_quad.vert"),
+                shader!("star_quad.frag"),
+                &per_instance,
+                &star_attrs,
+                vk::PrimitiveTopology::TRIANGLE_STRIP,
+                additive,
+                rgb,
+                hdr_vk_format,
+            )?;
             let near_attrs = [
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
                 vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32_SFLOAT, offset: 12 },
                 vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32_SFLOAT, offset: 16 },
                 vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R32_SFLOAT, offset: 20 },
             ];
-            for k in 0..2 {
-                near_pipeline[k] = gpu.create_pipeline(
-                    star_layout,
-                    near_vs[k],
-                    near_fs[k],
-                    &[vk::VertexInputBindingDescription { binding: 0, stride: 32, input_rate: vk::VertexInputRate::INSTANCE }],
-                    &near_attrs,
-                    vk::PrimitiveTopology::TRIANGLE_LIST,
-                    Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA)),
-                    rgb,
-                    hdr_vk_format,
-                )?;
-            }
+            let near_pipeline = gpu.create_pipeline(
+                star_layout,
+                shader!("near.vert"),
+                shader!("near.frag"),
+                &[vk::VertexInputBindingDescription { binding: 0, stride: 32, input_rate: vk::VertexInputRate::INSTANCE }],
+                &near_attrs,
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA)),
+                rgb,
+                hdr_vk_format,
+            )?;
             let comp_pipeline = gpu.create_pipeline(
                 comp_layout,
                 shader!("composite.vert"),
@@ -1016,7 +971,7 @@ impl Renderer {
                         None,
                     )?,
                     queries_valid: false,
-                    sky_rows: (0, 0),
+                    sky_work: [0; 3],
                     set,
                     ubo,
                     draw_capacity: 0,
@@ -1030,12 +985,29 @@ impl Renderer {
                     bright_draws: Buffer::null(),
                     bright_list: Buffer::null(),
                     bright_list_capacity: 0,
-                    fx_counter: Buffer::null(),
                     near_capacity: 0,
                     near: Buffer::null(),
                     staging_head: 0,
                     egui_free: Vec::new(),
+                    meter: gpu.create_buffer(
+                        64 * 4,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                        MemKind::Readback,
+                    )?,
+                    meter_set: d.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&[meter_set_layout]),
+                    )?[0],
+                    meter_frame: None,
                 };
+                let meter_info = [vk::DescriptorBufferInfo { buffer: slot.meter.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(slot.meter_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&meter_info)],
+                    &[],
+                );
                 let ubo_info = [vk::DescriptorBufferInfo { buffer: slot.ubo.buffer, offset: 0, range: vk::WHOLE_SIZE }];
                 d.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
@@ -1043,20 +1015,6 @@ impl Renderer {
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(&ubo_info)],
-                    &[],
-                );
-                slot.fx_counter = gpu.create_buffer(
-                    16,
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                    MemKind::Readback,
-                )?;
-                let fxc_info = [vk::DescriptorBufferInfo { buffer: slot.fx_counter.buffer, offset: 0, range: vk::WHOLE_SIZE }];
-                d.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(5)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&fxc_info)],
                     &[],
                 );
                 slot.bright_cmd = gpu.create_buffer(
@@ -1152,6 +1110,9 @@ impl Renderer {
                 bright_cull_pipeline,
                 near_pipeline,
                 comp_pipeline,
+                meter_set_layout,
+                meter_layout,
+                meter_pipeline,
                 comp_set,
                 sampler,
                 egui: Some(egui),
@@ -1185,6 +1146,7 @@ impl Renderer {
                 psf,
                 psf_image,
                 psf_sampler,
+                eye_cache: ((0.0, 0.0, 0.0, 0.0), eye::EyeUbo::zero()),
                 screenshot_path: None,
                 screenshot_buf: Buffer::null(),
                 hdr_readback_requested: false,
@@ -1194,7 +1156,8 @@ impl Renderer {
             };
             r.set_color_lut(&lut);
             r.recreate_targets()?;
-            r.sky.ensure_res(&r.gpu, r.cmd_pool, &r.tuning.sky(), None)?;
+            let ext = r.targets.extent;
+            r.sky.ensure_res(&r.gpu, r.cmd_pool, &r.tuning.sky(), None, (ext.width, ext.height))?;
             Ok(r)
         }
     }
@@ -1659,92 +1622,56 @@ impl Renderer {
         self.tuning.trail_point_max_px.clamp(0.0, self.max_point_side() - 8.0)
     }
 
-    /// Energia (lum_v · exposure_scale / (4π d²), i.e. sem o fator de cor) acima da qual uma
-    /// estrela PODE virar quad grande (não cabe num ponto de `Tuning::point_max_px`). O app conta
-    /// em `bright_count` as estrelas do prefixo cuja energia na distância mínima do nó passa disto.
-    /// Conservador: usa o maior canal da LUT atual e, com motion blur, o rastro mais longo que
-    /// ainda vai para os pontos-com-rastro. Depende de `frame.kernel`, `saturation_level`,
-    /// `psf_sigma_px` e `motion_blur`.
-    pub fn bright_energy_threshold(&self, frame: &FrameParams) -> f32 {
-        use std::f32::consts::PI;
-        let s = frame.saturation_level.max(1e-12);
-        let t = &self.tuning;
-        let side = self.max_point_side();
-        // Com motion blur, um ponto-com-rastro gasta até trail_point_max px do lado com o rastro.
-        let l = if frame.motion_blur { self.trail_point_max() } else { 0.0 };
-        let emax = match frame.kernel {
-            Kernel::Compact => {
-                // Disco/cápsula: meio-lado = L/2 + R + 0.7072, área = πR² + 2RL + π/12 = E/S.
-                let r = (0.5 * (side - l) - 0.7072).max(0.0);
-                let e_disc = s * (PI * r * r + 2.0 * r * l + PI / 12.0);
-                // Quadrado/faixa (só existe enquanto w < compact_disc_px): meio-lado =
-                // L/2 + (w + 1)/2 + 0.125, área = w(L + w).
-                let w = (side - l - 1.25).max(1.0);
-                if w < t.compact_disc_px { e_disc.min(s * w * (w + l)) } else { e_disc }
-            }
-            Kernel::Gaussian => {
-                // Saturada: meio-lado = L/2 + ρc + x_r + δ; E = S·[πρc² + 2ρc(L + πB) + 2LB + C].
-                let delta = 0.25f32;
-                let a = (std::f32::consts::TAU * (frame.psf_sigma_px * frame.psf_sigma_px + 1.0 / 12.0 - delta * delta)).max(1e-6);
-                let c = (t.kernel_cut / s).min(std::f32::consts::E.recip());
-                let r2 = -(a / PI) * c.ln();
-                let xr = r2.sqrt();
-                let b = (0.5 * a.sqrt() * erf_approx((-c.ln()).sqrt()) - c * xr) / (1.0 - c);
-                let cc = (a * (1.0 - c) - PI * r2 * c) / (1.0 - c);
-                let rc = (0.5 * (side - l) - xr - delta).max(0.0);
-                s * (PI * rc * rc + 2.0 * rc * (l + PI * b) + 2.0 * l * b + cc)
-            }
-        };
-        // Passe brilhante também para as estrelas com PSF do instrumento ou comprimidas.
-        let focal = 0.5 * self.targets.extent.height as f32 / (0.5 * frame.fov_y).tan();
-        let emax = emax.min(self.fx_ubo(frame, focal)[0][2]);
-        0.98 * emax / self.lut_max_channel
+    /// Energia (lum_v · exposure_scale / (4π d²), i.e. sem o fator de cor; branco = 1) acima da qual
+    /// uma estrela PODE precisar do passe brilhante (canal mais forte > E0 = `Tuning::fx_start`: recebe
+    /// a PSF do instrumento). O app conta em `bright_count` as estrelas do prefixo cuja energia na
+    /// distância mínima do nó passa disto. Conservador: usa o maior canal da LUT atual. O núcleo das
+    /// estrelas fracas tem tamanho fixo (ponto de 2 px; ponto-com-rastro de no máximo
+    /// `trail_point_max_px` + 2.25 px), então nenhuma estrela abaixo de E0 deixa de caber num ponto.
+    pub fn bright_energy_threshold(&self) -> f32 {
+        0.98 * self.tuning.fx_start.max(0.0) / self.lut_max_channel
     }
 
-    /// Parâmetros do passe brilhante (UBO fx0..fx3, ver shaders/common.glsl e fx.glsl).
-    /// `focal` = distância focal em px (escala angular do modo olho).
+    /// Parâmetros do passe brilhante (UBO fx0..fx3, ver shaders/common.glsl, fx.glsl e psf.glsl).
+    /// `focal` = distância focal em px (escala angular do modo olho). Energias com branco = 1.
     fn fx_ubo(&self, frame: &FrameParams, focal: f32) -> [[f32; 4]; 4] {
-        const OFF: f32 = 3e38;
         let t = &self.tuning;
-        let s = frame.saturation_level.max(1e-12);
-        let e0 = t.fx_start.max(0.0) * s;
-        let knee = match frame.compression {
-            Compression::Faithful => OFF,
-            Compression::Compressed => frame.compression_knee.max(1e-6) * s,
-        };
+        let e0 = t.fx_start.max(0.0);
         let px_per_deg = focal * std::f32::consts::PI / 180.0;
-        let vis = t.fx_visible.max(1e-12) * s;
-        let cut = t.fx_cut.max(1e-12) * s;
+        let vis = t.fx_visible.max(1e-12);
+        let cut = t.fx_cut.max(1e-12);
         let max_px = t.fx_max_px.max(4.0);
+        // Nos dois modos toda estrela acima de E0 vai para o passe brilhante (PSF física misturada ao
+        // núcleo fraco entre E0 e 4·E0).
         match frame.instrument {
-            Instrument::Compact => [[0.0, e0, knee, knee], [0.0, 0.0, 0.0, cut], [1.0, 1.0, 0.0, max_px], [0.0, 1.0, vis, 0.0]],
-            // PSF física (psf.glsl): toda estrela acima de E0 vai para o passe brilhante; as partes
-            // são truncadas no limiar de visibilidade (a energia truncada vai para o centro).
-            Instrument::Telescope => [[1.0, e0, e0.min(knee), knee], [0.0, 0.0, 8.0, vis], [1.0, 1.0, 0.0, max_px], [0.0, 1.0, vis, 0.0]],
+            // PSF física (psf.glsl): as partes são truncadas no limiar de visibilidade (a energia
+            // truncada vai para o centro).
+            Instrument::Telescope => [[1.0, e0, 0.0, 0.0], [0.0, 0.0, 4.0, vis], [1.0, 1.0, 0.0, max_px], [0.0, 1.0, vis, 0.0]],
             Instrument::Eye => {
-                let n = (t.eye_needles.clamp(2, 512) / 2) * 2;
+                let n = Self::eye_needles(t);
                 let r0 = (t.eye_r0_deg * px_per_deg).max(1.0);
                 let ring = (t.eye_ring_deg * px_per_deg).max(4.0);
                 let ring_w = t.eye_ring_width.max(0.01);
                 // Frações saneadas: o núcleo nunca fica negativo.
                 let fr = t.eye_corona_fraction.clamp(0.0, 0.95);
                 let fg = t.eye_ring_fraction.clamp(0.0, 0.95 - fr);
-                // Limiar do passe brilhante: o menor E_max em que algum efeito passa do limiar de
-                // visibilidade (inverte fx_fractions em fx.glsl: pico = φ·(E_max − E0)/D ≥ vis·S).
-                let from_peak = |phi: f32, denom: f32| if phi > 0.0 && denom.is_finite() { e0 + vis * denom / phi } else { OFF };
-                let (n_b, c) = ring_norm_blue(ring, ring_w, max_px);
-                let thr = from_peak(fr, n as f32 * r0).min(from_peak(fg, n_b / (1.0 - c)));
-                [[2.0, e0, thr.min(knee), knee], [fr, fg, n as f32, cut], [r0, ring, ring_w, max_px], [0.6, eye_weight_sum(n / 2), vis, 0.0]]
+                // PSF física do olho (src/eye.rs, psf.glsl) + agulhas e anel (fx.glsl).
+                [[2.0, e0, 0.0, 0.0], [fr, fg, n as f32, cut], [r0, ring, ring_w, max_px], [0.6, eye_weight_sum(n / 2), vis, 0.0]]
             }
         }
+    }
+
+    /// Nº de agulhas do modo olho (par: vêm em pares opostos).
+    fn eye_needles(t: &Tuning) -> u32 {
+        (t.eye_needles.clamp(2, 512) / 2) * 2
     }
 
     /// Nº de raios (partes além do núcleo) do passe brilhante neste quadro.
     fn fx_rays(frame: &FrameParams, t: &Tuning) -> u32 {
         match frame.instrument {
-            Instrument::Compact => 0,
-            Instrument::Telescope => 8,
-            Instrument::Eye => (t.eye_needles.clamp(2, 512) / 2) * 2,
+            // 4 linhas dos picos (psf.glsl).
+            Instrument::Telescope => 4,
+            Instrument::Eye => Self::eye_needles(t),
         }
     }
 
@@ -1804,7 +1731,8 @@ impl Renderer {
             return Ok(());
         }
         // Resoluções dos mapas do céu (Tuning): recria se mudaram (espera a GPU).
-        self.sky.ensure_res(&self.gpu, self.cmd_pool, &self.tuning.sky(), frame.unresolved.then_some(frame.camera_pos))?;
+        let ext = self.targets.extent;
+        self.sky.ensure_res(&self.gpu, self.cmd_pool, &self.tuning.sky(), frame.unresolved.then_some(frame.camera_pos), (ext.width, ext.height))?;
         let si = (self.frame % FRAMES as u64) as usize;
         unsafe {
             let fence = self.slots[si].fence;
@@ -1840,6 +1768,18 @@ impl Renderer {
         let extent = self.targets.extent;
         let (w, h) = (extent.width as f32, extent.height as f32);
         let focal = 0.5 * h / (0.5 * frame.fov_y).tan();
+        // PSF do olho em pixels para a distância focal deste quadro (src/eye.rs; refeita só quando o
+        // FOV, a resolução ou a tuning mudam).
+        let eye_ubo = if frame.instrument == Instrument::Eye {
+            let t = &self.tuning;
+            let key = (focal, (focal * std::f32::consts::FRAC_PI_2).min(t.fx_max_px.max(4.0)), t.eye_age_years, t.eye_pigment);
+            if self.eye_cache.0 != key {
+                self.eye_cache = (key, eye::build(key.0, key.1, key.2, key.3));
+            }
+            self.eye_cache.1
+        } else {
+            eye::EyeUbo::zero()
+        };
         let mb = frame.motion_blur;
         let view_open = if mb { frame.view_open } else { frame.view_now };
         let view_mid = if mb { (frame.view_now + view_open) * 0.5 } else { frame.view_now };
@@ -1868,18 +1808,8 @@ impl Renderer {
                 view_open: mat3_cols(&view_open),
                 view_mid: mat3_cols(&view_mid),
                 proj: [focal, 0.5 * w, 0.5 * h, self.gpu.limits.point_size_granularity],
-                inv_half: [2.0 / w, 2.0 / h, max_side, t.trail_min_radius_px],
-                photo: [
-                    k.log2() - sv_core::LUM_CODE_BIAS,
-                    frame.e_cut_v,
-                    std::f32::consts::TAU * (frame.psf_sigma_px * frame.psf_sigma_px + 1.0 / 12.0),
-                    frame.saturation_level,
-                ],
-                kern: [t.kernel_cut, t.bilinear_lo, 1.0 / (t.bilinear_hi - t.bilinear_lo).max(1e-12), k],
-                comp: {
-                    let lo = t.compact_square_px.max(1.0);
-                    [lo, t.compact_disc_px.max(lo + 1e-3), 1.0 / frame.saturation_level.max(1e-12), 0.0]
-                },
+                inv_half: [2.0 / w, 2.0 / h, max_side, 0.0],
+                photo: [k.log2() - sv_core::LUM_CODE_BIAS, frame.e_cut_v, k, 0.0],
                 near: {
                     let o = if mb { near_offset_open } else { Vec3::ZERO };
                     [o.x, o.y, o.z, t.limb_darkening]
@@ -1888,6 +1818,8 @@ impl Renderer {
                 fx: self.fx_ubo(frame, focal),
                 psf: self.psf.ubo(),
                 psf_tab: self.psf.tab,
+                eye: eye_ubo.par,
+                eye_tab: eye_ubo.tab,
                 lut: self.lut,
             }
         };
@@ -2069,6 +2001,7 @@ impl Renderer {
 
         // ---------------- Gravação do command buffer ----------------
         let d = &self.gpu.device;
+        self.slots[si].meter_frame = frame.meter.then_some(self.frame);
         let slot = &self.slots[si];
         let cmd = slot.cmd;
         let swap_image = self.targets.images[image_index];
@@ -2092,18 +2025,8 @@ impl Renderer {
                 let mb = [vk::MemoryBarrier2::default()
                     .src_stage_mask(S::COPY)
                     .src_access_mask(A::TRANSFER_WRITE)
-                    .dst_stage_mask(S::VERTEX_ATTRIBUTE_INPUT)
-                    .dst_access_mask(A::VERTEX_ATTRIBUTE_READ)];
-                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
-            }
-            // Contador de estrelas comprimidas: zera antes dos fragment shaders.
-            d.cmd_fill_buffer(cmd, slot.fx_counter.buffer, 0, vk::WHOLE_SIZE, 0);
-            {
-                let mb = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(S::CLEAR)
-                    .src_access_mask(A::TRANSFER_WRITE)
-                    .dst_stage_mask(S::FRAGMENT_SHADER)
-                    .dst_access_mask(A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE)];
+                    .dst_stage_mask(S::VERTEX_ATTRIBUTE_INPUT | S::VERTEX_SHADER | S::COMPUTE_SHADER)
+                    .dst_access_mask(A::VERTEX_ATTRIBUTE_READ | A::SHADER_STORAGE_READ)];
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
             }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 1);
@@ -2115,6 +2038,9 @@ impl Renderer {
                 dust: frame.dust,
                 unresolved: frame.unresolved,
                 step_scale: frame.unresolved_step_scale,
+                view: view_mid,
+                focal,
+                screen: [w, h],
             };
             sky_report = self.sky.record(&self.gpu, cmd, self.frame, &sky_in, &self.tuning.sky(), slot.query_pool, 7, 8);
             ubo.sky = self.sky.ubo(frame.camera_pos, frame.dust);
@@ -2123,10 +2049,6 @@ impl Renderer {
             // Seleção do passe brilhante (compute, timestamps 11 e 12): lista compacta das estrelas
             // dos prefixos que precisam dele, com o campo de extinção deste quadro.
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 11);
-            let ki = match frame.kernel {
-                Kernel::Compact => 0,
-                Kernel::Gaussian => 1,
-            };
             if n_bright > 0 {
                 let mb = [vk::MemoryBarrier2::default()
                     .src_stage_mask(S::COMPUTE_SHADER)
@@ -2134,7 +2056,7 @@ impl Renderer {
                     .dst_stage_mask(S::COMPUTE_SHADER)
                     .dst_access_mask(A::SHADER_SAMPLED_READ)];
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.bright_cull_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.bright_cull_pipeline);
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.star_layout, 0, &[slot.set, self.sky.field_set()], &[]);
                 let groups = (bright_stars as u32).div_ceil(64);
                 let gx = groups.min(65535);
@@ -2185,35 +2107,37 @@ impl Renderer {
             d.cmd_bind_vertex_buffers(cmd, 0, &[self.star_buffer.buffer], &[0]);
             let stride = std::mem::size_of::<vk::DrawIndirectCommand>() as u32;
             if n_point > 0 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.point_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.point_pipeline);
                 d.cmd_draw_indirect(cmd, slot.point_indirect.buffer, 0, n_point, stride);
             }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 2);
             if n_trail > 0 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.trail_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.trail_pipeline);
                 d.cmd_draw_indirect(cmd, slot.trail_indirect.buffer, 0, n_trail, stride);
             }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 6);
             if n_quad > 0 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.quad_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.quad_pipeline);
                 d.cmd_draw_indirect(cmd, slot.quad_indirect.buffer, 0, n_quad, stride);
             }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 3);
             if n_bright > 0 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipeline);
                 d.cmd_draw_indirect(cmd, slot.bright_cmd.buffer, 0, 2, stride);
             }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 10);
             if !near.is_empty() {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.near_pipeline[ki]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.near_pipeline);
                 d.cmd_bind_vertex_buffers(cmd, 0, &[slot.near.buffer], &[0]);
                 d.cmd_draw(cmd, near_verts, near.len() as u32, 0, 0);
             }
             d.cmd_end_rendering(cmd);
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 4);
+            // Contagem da seleção do passe brilhante (BrightCmd, escrita no compute) lida pela CPU
+            // em collect_slot (RenderStats::bright_drawn).
             {
                 let mb = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(S::FRAGMENT_SHADER)
+                    .src_stage_mask(S::COMPUTE_SHADER)
                     .src_access_mask(A::SHADER_STORAGE_WRITE)
                     .dst_stage_mask(S::HOST)
                     .dst_access_mask(A::HOST_READ)];
@@ -2244,7 +2168,7 @@ impl Renderer {
                     L::SHADER_READ_ONLY_OPTIMAL,
                     S::COPY,
                     A::TRANSFER_READ,
-                    S::FRAGMENT_SHADER,
+                    S::FRAGMENT_SHADER | S::COMPUTE_SHADER,
                     A::SHADER_SAMPLED_READ,
                 );
             } else {
@@ -2256,10 +2180,36 @@ impl Renderer {
                     L::SHADER_READ_ONLY_OPTIMAL,
                     S::COLOR_ATTACHMENT_OUTPUT,
                     A::COLOR_ATTACHMENT_WRITE,
-                    S::FRAGMENT_SHADER,
+                    S::FRAGMENT_SHADER | S::COMPUTE_SHADER,
                     A::SHADER_SAMPLED_READ,
                 );
             }
+
+            // Medidor de luminância (LumMeter): histograma do alvo HDR num buffer legível pela CPU,
+            // lido quando o slot voltar (collect_slot), sem esperar a GPU.
+            d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 13);
+            if frame.meter {
+                d.cmd_fill_buffer(cmd, slot.meter.buffer, 0, vk::WHOLE_SIZE, 0);
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(S::TRANSFER)
+                    .src_access_mask(A::TRANSFER_WRITE)
+                    .dst_stage_mask(S::COMPUTE_SHADER)
+                    .dst_access_mask(A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE)];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.meter_pipeline);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.meter_layout, 0, &[self.comp_set, slot.meter_set], &[]);
+                let push = MeterPush { lo: LUM_METER_LOG2_MIN, hi: LUM_METER_LOG2_MAX, step: METER_STEP };
+                d.cmd_push_constants(cmd, self.meter_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                let groups = |n: u32| n.div_ceil(METER_STEP).div_ceil(16 * METER_SAMPLES);
+                d.cmd_dispatch(cmd, groups(extent.width), groups(extent.height), 1);
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(S::COMPUTE_SHADER)
+                    .src_access_mask(A::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(S::HOST)
+                    .dst_access_mask(A::HOST_READ)];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+            }
+            d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, slot.query_pool, 14);
 
             // Composição + UI no swapchain.
             image_barrier(
@@ -2284,8 +2234,7 @@ impl Renderer {
             );
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_layout, 0, &[self.comp_set], &[]);
-            let push: [u32; 3] =
-                [(frame.tonemap == Tonemap::HuePreserve) as u32, frame.dither as u32, self.frame as u32];
+            let push: [u32; 2] = [frame.dither as u32, self.frame as u32];
             d.cmd_push_constants(cmd, self.comp_layout, vk::ShaderStageFlags::FRAGMENT, 0, bytemuck::bytes_of(&push));
             d.cmd_draw(cmd, 3, 1, 0, 0);
             if let (Some(ui), Some(egui)) = (ui.as_ref(), self.egui.as_mut()) {
@@ -2342,7 +2291,7 @@ impl Renderer {
         self.staged_this_frame = 0;
         self.slots[si].staging_head = self.staging_head;
         self.slots[si].queries_valid = true;
-        self.slots[si].sky_rows = (sky_report.field_rows, sky_report.cube_rows);
+        self.slots[si].sky_work = sky_report.work;
 
         // Leituras (raras): espera o quadro terminar e lê os buffers mapeados.
         if want_hdr || shot.is_some() {
@@ -2408,7 +2357,6 @@ impl Renderer {
                     + s.bright_cmd.size
                     + s.bright_list.size
                     + s.bright_draws.size
-                    + s.fx_counter.size
                     + s.near.size
             })
             .sum();
@@ -2441,6 +2389,7 @@ impl Renderer {
         st.unresolved_accum = sky_report.cube_accum;
         st.sky_bytes = sky_report.bytes;
         st.unresolved_res_now = sky_report.cube_res;
+        st.unresolved_patch_now = sky_report.patch_res;
         st.gpu_memory_bytes = self.star_buffer.size
             + self.staging.size
             + self.targets.hdr.bytes
@@ -2470,9 +2419,10 @@ impl Renderer {
                 self.stats.gpu_unresolved_build_ms = ms(7, 8);
                 self.stats.gpu_unresolved_draw_ms = ms(12, 9);
                 // Linhas do mesmo quadro dos tempos; corrige o custo estimado por linha.
-                self.stats.ext_field_rows = slot.sky_rows.0;
-                self.stats.unresolved_rows = slot.sky_rows.1;
-                self.sky.feedback(slot.sky_rows, ms(1, 8));
+                self.stats.ext_field_rows = slot.sky_work[0];
+                self.stats.unresolved_rows = slot.sky_work[1];
+                self.stats.unresolved_patch_tiles = slot.sky_work[2];
+                self.sky.feedback(slot.sky_work, ms(1, 8));
                 self.stats.gpu_points_ms = ms(9, 2);
                 self.stats.gpu_trail_points_ms = ms(2, 6);
                 self.stats.gpu_quads_ms = ms(6, 3);
@@ -2481,11 +2431,17 @@ impl Renderer {
                 self.stats.gpu_near_ms = ms(10, 4);
                 self.stats.gpu_composite_ms = ms(4, 5);
                 self.stats.gpu_total_ms = ms(0, 5);
+                self.stats.gpu_meter_ms = ms(13, 14);
             }
         }
         if slot.queries_valid {
-            self.stats.compressed_stars = unsafe { (slot.fx_counter.ptr as *const u32).read_volatile() };
             self.stats.bright_drawn = unsafe { (slot.bright_cmd.ptr as *const BrightCmd).read_volatile().core[1] };
+        }
+        if let Some(measured) = slot.meter_frame {
+            let mut bins = [0u32; 64];
+            // SAFETY: buffer mapeado de 64 u32; o slot já foi concluído (fence esperada).
+            unsafe { std::ptr::copy_nonoverlapping(slot.meter.ptr as *const u32, bins.as_mut_ptr(), 64) };
+            self.stats.meter = Some(LumMeter { bins, log2_min: LUM_METER_LOG2_MIN, log2_max: LUM_METER_LOG2_MAX, frame: measured });
         }
         self.staging_tail = self.staging_tail.max(slot.staging_head);
         if let Some(egui) = self.egui.as_mut() {
@@ -2549,8 +2505,8 @@ impl Drop for Renderer {
                     &mut slot.bright_cmd,
                     &mut slot.bright_draws,
                     &mut slot.bright_list,
-                    &mut slot.fx_counter,
                     &mut slot.near,
+                    &mut slot.meter,
                 ] {
                     self.gpu.destroy_buffer(b);
                 }
@@ -2562,15 +2518,16 @@ impl Drop for Renderer {
             d.destroy_sampler(self.psf_sampler, None);
             self.gpu.destroy_image(&mut self.psf_image);
             self.sky.destroy(&self.gpu);
-            for k in 0..2 {
-                d.destroy_pipeline(self.point_pipeline[k], None);
-                d.destroy_pipeline(self.trail_pipeline[k], None);
-                d.destroy_pipeline(self.quad_pipeline[k], None);
-                d.destroy_pipeline(self.bright_pipeline[k], None);
-                d.destroy_pipeline(self.bright_cull_pipeline[k], None);
-                d.destroy_pipeline(self.near_pipeline[k], None);
-            }
+            d.destroy_pipeline(self.point_pipeline, None);
+            d.destroy_pipeline(self.trail_pipeline, None);
+            d.destroy_pipeline(self.quad_pipeline, None);
+            d.destroy_pipeline(self.bright_pipeline, None);
+            d.destroy_pipeline(self.bright_cull_pipeline, None);
+            d.destroy_pipeline(self.near_pipeline, None);
             d.destroy_pipeline(self.comp_pipeline, None);
+            d.destroy_pipeline(self.meter_pipeline, None);
+            d.destroy_pipeline_layout(self.meter_layout, None);
+            d.destroy_descriptor_set_layout(self.meter_set_layout, None);
             d.destroy_pipeline_layout(self.star_layout, None);
             d.destroy_pipeline_layout(self.comp_layout, None);
             d.destroy_descriptor_set_layout(self.star_set_layout, None);

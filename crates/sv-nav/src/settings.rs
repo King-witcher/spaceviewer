@@ -6,16 +6,6 @@ pub const DEFAULT_M_WHITE: f64 = 3.0;
 pub const M_WHITE_MIN: f64 = -30.0;
 pub const M_WHITE_MAX: f64 = 30.0;
 
-/// Curva de tons aplicada na composição (ver DESIGN.md, "Composição").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Tonemap {
-    /// Corte por canal em 1.0, como um sensor real (estrelas saturadas tendem ao branco).
-    #[default]
-    Clip,
-    /// Compressão que preserva o matiz das estrelas saturadas.
-    HuePreserving,
-}
-
 /// Balanço de branco.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WhiteBalance {
@@ -35,6 +25,22 @@ impl WhiteBalance {
             WhiteBalance::D65 => None,
         }
     }
+
+    /// Nome para a interface.
+    pub fn label(self) -> &'static str {
+        match self {
+            WhiteBalance::SunWhite => "Cor vista do espaço",
+            WhiteBalance::D65 => "Cor vista da Terra",
+        }
+    }
+
+    /// Explicação curta para a interface.
+    pub fn description(self) -> &'static str {
+        match self {
+            WhiteBalance::SunWhite => "Fora da atmosfera, a luz do Sol é o branco de referência: o Sol aparece branco.",
+            WhiteBalance::D65 => "Branco da luz do dia (D65), filtrada pela atmosfera: o Sol aparece levemente amarelado.",
+        }
+    }
 }
 
 /// Estado das opções de visualização (só estado + métodos de alternância; quem aplica é o app
@@ -47,7 +53,6 @@ pub struct ViewSettings {
     /// Valor para o qual [`ViewSettings::reset_exposure`] volta.
     pub m_white_default: f64,
     pub motion_blur: bool,
-    pub tonemap: Tonemap,
     pub white_balance: WhiteBalance,
     /// Extinção/avermelhamento pela poeira interestelar.
     pub dust: bool,
@@ -59,8 +64,7 @@ impl Default for ViewSettings {
         ViewSettings {
             m_white: DEFAULT_M_WHITE,
             m_white_default: DEFAULT_M_WHITE,
-            motion_blur: false,
-            tonemap: Tonemap::default(),
+            motion_blur: true,
             white_balance: WhiteBalance::default(),
             dust: true,
             hud_visible: true,
@@ -93,14 +97,6 @@ impl ViewSettings {
 
     pub fn toggle_motion_blur(&mut self) {
         self.motion_blur = !self.motion_blur;
-    }
-
-    /// Alterna entre os modos de tonemap.
-    pub fn cycle_tonemap(&mut self) {
-        self.tonemap = match self.tonemap {
-            Tonemap::Clip => Tonemap::HuePreserving,
-            Tonemap::HuePreserving => Tonemap::Clip,
-        };
     }
 
     /// Alterna Sol branco ↔ D65.
@@ -162,16 +158,14 @@ mod tests {
         let mut v = ViewSettings::default();
         let d = v;
         v.toggle_motion_blur();
-        v.cycle_tonemap();
         v.toggle_white_balance();
         v.toggle_dust();
         v.toggle_hud();
         assert_eq!(
-            (v.motion_blur, v.tonemap, v.white_balance, v.dust, v.hud_visible),
-            (!d.motion_blur, Tonemap::HuePreserving, WhiteBalance::D65, !d.dust, !d.hud_visible)
+            (v.motion_blur, v.white_balance, v.dust, v.hud_visible),
+            (!d.motion_blur, WhiteBalance::D65, !d.dust, !d.hud_visible)
         );
         v.toggle_motion_blur();
-        v.cycle_tonemap();
         v.toggle_white_balance();
         v.toggle_dust();
         v.toggle_hud();

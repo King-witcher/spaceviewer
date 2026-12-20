@@ -41,16 +41,12 @@ fn main() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
-        // Os shaders de estrelas saem em duas variantes, uma por kernel (ver shaders/common.glsl):
-        // <nome>.spv (COMPACT) e <nome>.gauss.spv (-DSV_GAUSSIAN).
-        // O campo de extinção sai em R16F (padrão) e R32F (.r32f, GPU sem extended formats).
-        let star = name.starts_with("star_") || name.starts_with("near");
-        let variants: &[(&str, Option<&str>)] = if star {
-            &[("", None), (".gauss", Some("-DSV_GAUSSIAN"))]
-        } else if name == "ext_field.comp" {
-            &[("", None), (".r32f", Some("-DSV_FIELD_R32F"))]
-        } else {
-            &[("", None)]
+        // O campo de extinção sai em R16F (padrão) e R32F (.r32f, GPU sem extended formats); a luz não
+        // resolvida em cubemap (padrão) e mapa de detalhe alinhado à vista (.patch).
+        let variants: &[(&str, Option<&str>)] = match name {
+            "ext_field.comp" => &[("", None), (".r32f", Some("-DSV_FIELD_R32F"))],
+            "unresolved.comp" => &[("", None), (".patch", Some("-DSV_PATCH"))],
+            _ => &[("", None)],
         };
         for (suffix, define) in variants {
             let dst = out.join(format!("{name}{suffix}.spv"));

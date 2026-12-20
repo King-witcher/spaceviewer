@@ -14,6 +14,15 @@
 //!   (L☉V·pc⁻²·sr⁻¹, sRGB linear), um `gm_unresolved_radiance` por texel; um passe de tela cheia
 //!   (`shaders/unresolved_draw.frag`) soma radiância × exposure_scale × ângulo sólido do pixel no
 //!   alvo HDR, antes das estrelas.
+//! * **Mapa de detalhe** (mesmo shader, variante `.patch`): o cubemap tem texel de ~2/F rad, dezenas
+//!   de pixels com campo estreito. Quando ele fica mais grosso que `Tuning::unresolved_patch_px`
+//!   pixels, um mapa 2D RGBA16F alinhado à vista (projeção gnômica, texel = `patch_px` px no
+//!   centro, PATCH_MARGIN além da tela em cada eixo) é montado do mesmo jeito; o passe de tela cheia
+//!   o usa onde ele cobre o pixel e cai para o cubemap fora dele (transição nos últimos PATCH_BLEND
+//!   texels). Ele é remontado quando a tela sai dele (girou mais que a margem), quando o zoom passa
+//!   de PATCH_ZOOM × o da montagem, ou pelas mesmas regras de câmera/m_lim do cubemap; enquanto a
+//!   nova montagem anda, o anterior (ou o cubemap) é desenhado. O mapa guarda radiância, então o
+//!   brilho por pixel não depende do FOV nem da resolução do mapa (só exposure × Ω do pixel).
 //!
 //! Atualização: cada mapa tem duas imagens (frente = a que é lida, fundo = a que está sendo
 //! montada). Uma montagem é dividida em faixas de linhas, `Tuning::sky_update_frames` quadros por
@@ -55,6 +64,15 @@ const FIELD_ZC: f64 = 2000.0;
 /// (100 kpc); 1024 em 86 kpc dá p95 4%). F = 512 de 16 a 32 kpc, 1024 até 64, 2048 além.
 const CUBE_REF_DIST: f64 = 16000.0;
 const ROOT_HALF: f64 = sv_core::octree::ROOT_HALF;
+/// Mapa de detalhe: abertura (por eixo) em relação à tela na montagem, para a vista girar um pouco
+/// sem sair dele; texels de transição para o cubemap na borda (= PATCH_BLEND de
+/// unresolved_draw.frag); zoom (texel em px / `patch_px`) a partir do qual ele é remontado.
+const PATCH_MARGIN: f32 = 1.2;
+const PATCH_BLEND: f32 = 16.0;
+const PATCH_ZOOM: f32 = 1.5;
+/// Montagem nova do mapa de detalhe: prévias com texel PATCH_PREVIEW ×, depois metade disso... até a
+/// resolução cheia (custos 1/16, 1/4, 1), cada uma desenhada enquanto a seguinte é montada.
+const PATCH_PREVIEW: u32 = 4;
 
 /// Resoluções e agenda dos mapas (subconjunto de `Tuning`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +87,7 @@ pub(crate) struct SkyTuning {
     pub accum_max: u32,
     pub move_frac: f32,
     pub budget_ms: f32,
+    pub patch_px: f32,
 }
 
 /// Entradas do quadro.
@@ -79,6 +98,10 @@ pub(crate) struct SkyInputs {
     pub dust: bool,
     pub unresolved: bool,
     pub step_scale: f32,
+    /// Rotação mundo → câmera do passe de tela cheia, distância focal (px) e tamanho da tela (px).
+    pub view: Mat3,
+    pub focal: f32,
+    pub screen: [f32; 2],
 }
 
 /// O que foi feito no quadro + idade dos mapas (vai para `RenderStats`).
@@ -94,6 +117,10 @@ pub(crate) struct SkyReport {
     pub field_urgent: bool,
     pub bytes: u64,
     pub cube_res: u32,
+    /// Texels do mapa de detalhe desenhado ([0, 0] = só o cubemap).
+    pub patch_res: [u32; 2],
+    /// Trabalho do quadro para `feedback`: [linhas do campo, linhas do cubemap, blocos do mapa].
+    pub work: [u32; 3],
 }
 
 struct SkyImage {
@@ -171,6 +198,67 @@ struct CubeBuild {
     rows_done: u32,
 }
 
+/// Vista de um mapa de detalhe: rotação mundo → câmera do mapa (ortonormal), tangentes das
+/// meias-aberturas, distância focal (px) da montagem, texels usados (W, H; ≤ os da imagem) e fator
+/// do texel em relação à resolução cheia (1 = cheia; > 1 = prévia).
+#[derive(Clone, Copy, Debug)]
+struct PatchView {
+    view: Mat3,
+    ext: [f32; 2],
+    focal: f32,
+    dim: (u32, u32),
+    coarse: u32,
+}
+
+impl PatchView {
+    /// Mapa centrado na vista atual cobrindo a imagem `full` (texel = `px` pixels da tela no
+    /// centro); a prévia cobre a mesma região com 1/coarse dos texels por eixo.
+    fn new(inp: &SkyInputs, full: (u32, u32), px: f32, coarse: u32) -> PatchView {
+        let ext = [0.5 * full.0 as f32 * px / inp.focal, 0.5 * full.1 as f32 * px / inp.focal];
+        let dim = (full.0.div_ceil(coarse), full.1.div_ceil(coarse));
+        // view_mid (rastro) é a média de duas rotações: reortonormaliza.
+        let view = Mat3::from_quat(glam::Quat::from_mat3(&inp.view).normalize());
+        PatchView { view, ext, focal: inp.focal, dim, coarse }
+    }
+
+    /// A tela atual cabe no mapa fora da faixa de transição (os cantos bastam: as bordas da tela
+    /// são grandes círculos, retas na gnômica) e o texel não passou de PATCH_ZOOM × o da montagem.
+    /// Blocos 8×8 (unidade de montagem: o orçamento anda de bloco em bloco).
+    fn tiles(&self) -> u32 {
+        self.dim.0.div_ceil(8) * self.dim.1.div_ceil(8)
+    }
+
+    fn fits(&self, inp: &SkyInputs) -> bool {
+        let m = self.view * inp.view.transpose();
+        let inner = |e: f32, d: u32| e * (1.0 - (PATCH_BLEND + 1.0) / (0.5 * d as f32));
+        let lim = [inner(self.ext[0], self.dim.0), inner(self.ext[1], self.dim.1)];
+        let (hw, hh) = (0.5 * inp.screen[0], 0.5 * inp.screen[1]);
+        inp.focal <= PATCH_ZOOM * self.focal
+            && [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].iter().all(|&(sx, sy)| {
+                let p = m * Vec3::new(sx * hw, sy * hh, -inp.focal);
+                p.z < 0.0 && (p.x / -p.z).abs() <= lim[0] && (p.y / -p.z).abs() <= lim[1]
+            })
+    }
+}
+
+struct PatchBuild {
+    snap: CubeSnap,
+    view: PatchView,
+    n_prev: u32,
+    /// Blocos 8×8 já montados (ordem: linha de blocos a linha de blocos).
+    tiles_done: u32,
+}
+
+/// Texels do mapa de detalhe para a tela `screen` (múltiplos de 8; 8×8 sem mapa de detalhe, para o
+/// conjunto de descritores do passe de tela cheia ter sempre uma imagem).
+fn patch_dim_for(px: f32, screen: (u32, u32)) -> (u32, u32) {
+    if px <= 0.0 || screen.0 == 0 || screen.1 == 0 {
+        return (8, 8);
+    }
+    let side = |s: u32| ((s as f32 * PATCH_MARGIN / px.max(0.25)).ceil() as u32).div_ceil(8).clamp(1, 1024) * 8;
+    (side(screen.0), side(screen.1))
+}
+
 pub(crate) struct Sky {
     pub field_sample_layout: vk::DescriptorSetLayout,
     field_store_layout: vk::DescriptorSetLayout,
@@ -179,10 +267,12 @@ pub(crate) struct Sky {
     probe_set_layout: vk::DescriptorSetLayout,
     field_pl: vk::PipelineLayout,
     cube_pl: vk::PipelineLayout,
+    patch_pl: vk::PipelineLayout,
     draw_pl: vk::PipelineLayout,
     probe_pl: vk::PipelineLayout,
     field_pipe: vk::Pipeline,
     cube_pipe: vk::Pipeline,
+    patch_pipe: vk::Pipeline,
     draw_pipe: vk::Pipeline,
     probe_pipe: vk::Pipeline,
     pool: vk::DescriptorPool,
@@ -190,12 +280,15 @@ pub(crate) struct Sky {
 
     field: [SkyImage; 2],
     cube: [SkyImage; 2],
+    patch: [SkyImage; 2],
     faint: SkyImage,
     field_sample_sets: [vk::DescriptorSet; 2],
     field_store_sets: [vk::DescriptorSet; 2],
     /// [i]: escreve na imagem i, lê a anterior (acumulação) da 1 − i.
     cube_comp_sets: [vk::DescriptorSet; 2],
-    cube_draw_sets: [vk::DescriptorSet; 2],
+    patch_comp_sets: [vk::DescriptorSet; 2],
+    /// [frente do cubemap][frente do mapa de detalhe].
+    draw_sets: [[vk::DescriptorSet; 2]; 2],
     probe_sets: [vk::DescriptorSet; 2],
     field_format: vk::Format,
     /// (N, K, F) das imagens atuais.
@@ -207,12 +300,20 @@ pub(crate) struct Sky {
     cube_front: usize,
     cube_snap: Option<CubeSnap>,
     cube_build: Option<CubeBuild>,
+    /// Texels do mapa de detalhe (W, H) das imagens atuais.
+    patch_dim: (u32, u32),
+    patch_front: usize,
+    patch_snap: Option<(CubeSnap, PatchView)>,
+    patch_build: Option<PatchBuild>,
+    /// Mapa de detalhe que o passe de tela cheia deste quadro usa.
+    patch_draw: Option<PatchView>,
     table_ver: u64,
     table_set: bool,
     /// Subpassos do campo usados na imagem atual (mudou → refaz).
     field_substeps: u32,
-    /// Custo estimado (ms de GPU) por linha de montagem: [campo, cubemap] (ver `feedback`).
-    ms_per_row: [f64; 2],
+    /// Custo estimado (ms de GPU) por unidade de montagem: [linha do campo, linha do cubemap, bloco
+    /// 8×8 do mapa de detalhe] (ver `feedback`).
+    ms_per_row: [f64; 3],
 }
 
 /// Distância de referência (pc) para "a câmera andou": distância à caixa do disco, ≥ 100 pc.
@@ -340,7 +441,7 @@ impl Sky {
                 binding(1, T::STORAGE_IMAGE, St::COMPUTE),
                 binding(2, T::STORAGE_IMAGE, St::COMPUTE),
             ])?;
-            let cube_draw_set_layout = mk(&[binding(0, T::COMBINED_IMAGE_SAMPLER, St::FRAGMENT)])?;
+            let cube_draw_set_layout = mk(&[binding(0, T::COMBINED_IMAGE_SAMPLER, St::FRAGMENT), binding(1, T::COMBINED_IMAGE_SAMPLER, St::FRAGMENT)])?;
             let probe_set_layout = mk(&[binding(0, T::COMBINED_IMAGE_SAMPLER, St::COMPUTE), binding(1, T::STORAGE_BUFFER, St::COMPUTE)])?;
             let pl = |set: vk::DescriptorSetLayout, stage: vk::ShaderStageFlags, size: u32| {
                 let sets = [set];
@@ -349,10 +450,13 @@ impl Sky {
             };
             let field_pl = pl(field_store_layout, St::COMPUTE, 64)?;
             let cube_pl = pl(cube_comp_set_layout, St::COMPUTE, 48)?;
-            let draw_pl = pl(cube_draw_set_layout, St::FRAGMENT, 64)?;
+            // Mesmo layout de conjunto (amostrador da tabela + destino + anterior), imagens 2D.
+            let patch_pl = pl(cube_comp_set_layout, St::COMPUTE, 96)?;
+            let draw_pl = pl(cube_draw_set_layout, St::FRAGMENT, 128)?;
             let probe_pl = pl(probe_set_layout, St::COMPUTE, 48)?;
             let field_pipe = gpu.create_compute_pipeline(field_pl, if field16 { spv!("ext_field.comp") } else { spv!("ext_field.comp.r32f") })?;
             let cube_pipe = gpu.create_compute_pipeline(cube_pl, spv!("unresolved.comp"))?;
+            let patch_pipe = gpu.create_compute_pipeline(patch_pl, spv!("unresolved.comp.patch"))?;
             let probe_pipe = gpu.create_compute_pipeline(probe_pl, spv!("ext_probe.comp"))?;
             let draw_pipe = gpu.create_pipeline(
                 draw_pl,
@@ -368,11 +472,11 @@ impl Sky {
                 hdr_format,
             )?;
             let sizes = [
-                vk::DescriptorPoolSize { ty: T::COMBINED_IMAGE_SAMPLER, descriptor_count: 8 },
-                vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 6 },
+                vk::DescriptorPoolSize { ty: T::COMBINED_IMAGE_SAMPLER, descriptor_count: 16 },
+                vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 10 },
                 vk::DescriptorPoolSize { ty: T::STORAGE_BUFFER, descriptor_count: 2 },
             ];
-            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(10).pool_sizes(&sizes), None)?;
+            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(14).pool_sizes(&sizes), None)?;
             let alloc2 = |l: vk::DescriptorSetLayout| -> Result<[vk::DescriptorSet; 2]> {
                 let ls = [l, l];
                 let v = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&ls))?;
@@ -381,7 +485,8 @@ impl Sky {
             let field_sample_sets = alloc2(field_sample_layout)?;
             let field_store_sets = alloc2(field_store_layout)?;
             let cube_comp_sets = alloc2(cube_comp_set_layout)?;
-            let cube_draw_sets = alloc2(cube_draw_set_layout)?;
+            let patch_comp_sets = alloc2(cube_comp_set_layout)?;
+            let draw_sets = [alloc2(cube_draw_set_layout)?, alloc2(cube_draw_set_layout)?];
             let probe_sets = alloc2(probe_set_layout)?;
             let sampler = d.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -402,22 +507,26 @@ impl Sky {
                 probe_set_layout,
                 field_pl,
                 cube_pl,
+                patch_pl,
                 draw_pl,
                 probe_pl,
                 field_pipe,
                 field_format,
                 cube_pipe,
+                patch_pipe,
                 draw_pipe,
                 probe_pipe,
                 pool,
                 sampler,
                 field: [SkyImage::null(), SkyImage::null()],
                 cube: [SkyImage::null(), SkyImage::null()],
+                patch: [SkyImage::null(), SkyImage::null()],
                 faint: SkyImage::null(),
                 field_sample_sets,
                 field_store_sets,
                 cube_comp_sets,
-                cube_draw_sets,
+                patch_comp_sets,
+                draw_sets,
                 probe_sets,
                 res: (0, 0, 0),
                 field_front: 0,
@@ -426,16 +535,21 @@ impl Sky {
                 cube_front: 0,
                 cube_snap: None,
                 cube_build: None,
+                patch_dim: (0, 0),
+                patch_front: 0,
+                patch_snap: None,
+                patch_build: None,
+                patch_draw: None,
                 table_ver: 0,
                 table_set: false,
                 field_substeps: 0,
-                ms_per_row: [0.006, 0.005],
+                ms_per_row: [0.006, 0.005, 0.00125],
             })
         }
     }
 
     pub fn bytes(&self) -> u64 {
-        self.field.iter().chain(self.cube.iter()).map(|i| i.bytes).sum::<u64>() + self.faint.bytes
+        self.field.iter().chain(self.cube.iter()).chain(self.patch.iter()).map(|i| i.bytes).sum::<u64>() + self.faint.bytes
     }
 
     /// Lado F do cubemap para a câmera: `cube_res` perto da galáxia, dobrando (até `cube_res_max`)
@@ -460,23 +574,26 @@ impl Sky {
     }
 
     /// (Re)cria as imagens se as resoluções mudaram (espera a GPU; zera e invalida os mapas).
-    /// `cam`: posição da câmera, para a resolução adaptativa do cubemap.
-    pub fn ensure_res(&mut self, gpu: &Gpu, pool: vk::CommandPool, t: &SkyTuning, cam: Option<DVec3>) -> Result<()> {
+    /// `cam`: posição da câmera, para a resolução adaptativa do cubemap; `screen`: tamanho da tela
+    /// (px), para o mapa de detalhe.
+    pub fn ensure_res(&mut self, gpu: &Gpu, pool: vk::CommandPool, t: &SkyTuning, cam: Option<DVec3>, screen: (u32, u32)) -> Result<()> {
         let want = (t.field_res.clamp(8, 2048), t.field_slices.clamp(4, 2048), self.cube_res_for(cam, t));
+        let want_patch = patch_dim_for(t.patch_px, screen);
         if t.field_substeps != self.field_substeps {
             // Mesma imagem, outra qualidade de integração: refaz o campo (montagem urgente).
             self.field_substeps = t.field_substeps;
             self.field_snap = None;
             self.field_build = None;
         }
-        if want == self.res && self.faint.image != vk::Image::null() {
+        if want == self.res && want_patch == self.patch_dim && self.faint.image != vk::Image::null() {
             return Ok(());
         }
         unsafe { gpu.device.device_wait_idle()? };
         let (n, k, f) = want;
         let new_field = (want.0, want.1) != (self.res.0, self.res.1);
         let new_cube = want.2 != self.res.2;
-        if new_field || new_cube {
+        let new_patch = want_patch != self.patch_dim;
+        if new_field || new_cube || new_patch {
             use vk::ImageUsageFlags as U;
             let mut imgs: Vec<(vk::Image, u32)> = Vec::new();
             for i in 0..2 {
@@ -509,6 +626,21 @@ impl Sky {
                         Some(vk::ImageViewType::TYPE_2D_ARRAY),
                     )?;
                     imgs.push((self.cube[i].image, 6));
+                }
+                if new_patch {
+                    self.patch[i].destroy(gpu);
+                    self.patch[i] = create_image(
+                        gpu,
+                        vk::ImageType::TYPE_2D,
+                        CUBE_FORMAT,
+                        vk::Extent3D { width: want_patch.0, height: want_patch.1, depth: 1 },
+                        1,
+                        vk::ImageCreateFlags::empty(),
+                        U::STORAGE | U::SAMPLED | U::TRANSFER_DST,
+                        vk::ImageViewType::TYPE_2D,
+                        None,
+                    )?;
+                    imgs.push((self.patch[i].image, 1));
                 }
             }
             gpu.one_shot(pool, |cmd| unsafe {
@@ -545,6 +677,12 @@ impl Sky {
                 self.cube_snap = None;
                 self.cube_build = None;
             }
+            if new_patch {
+                self.patch_dim = want_patch;
+                self.patch_snap = None;
+                self.patch_build = None;
+                self.patch_draw = None;
+            }
         }
         if self.faint.image == vk::Image::null() {
             // Tabela provisória (zeros) até o app chamar set_unresolved_table.
@@ -566,6 +704,9 @@ impl Sky {
                 let dst = img(self.cube[i].storage, g);
                 let prev = img(self.cube[1 - i].storage, g);
                 let cs = img(self.cube[i].sample, g);
+                let pdst = img(self.patch[i].storage, g);
+                let pprev = img(self.patch[1 - i].storage, g);
+                let ps = [img(self.patch[0].sample, g), img(self.patch[1].sample, g)];
                 fn w<'a>(set: vk::DescriptorSet, b: u32, ty: vk::DescriptorType, info: &'a [vk::DescriptorImageInfo]) -> vk::WriteDescriptorSet<'a> {
                     vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b).descriptor_type(ty).image_info(info)
                 }
@@ -576,7 +717,13 @@ impl Sky {
                     w(self.cube_comp_sets[i], 0, T::COMBINED_IMAGE_SAMPLER, &faint),
                     w(self.cube_comp_sets[i], 1, T::STORAGE_IMAGE, &dst),
                     w(self.cube_comp_sets[i], 2, T::STORAGE_IMAGE, &prev),
-                    w(self.cube_draw_sets[i], 0, T::COMBINED_IMAGE_SAMPLER, &cs),
+                    w(self.patch_comp_sets[i], 0, T::COMBINED_IMAGE_SAMPLER, &faint),
+                    w(self.patch_comp_sets[i], 1, T::STORAGE_IMAGE, &pdst),
+                    w(self.patch_comp_sets[i], 2, T::STORAGE_IMAGE, &pprev),
+                    w(self.draw_sets[i][0], 0, T::COMBINED_IMAGE_SAMPLER, &cs),
+                    w(self.draw_sets[i][0], 1, T::COMBINED_IMAGE_SAMPLER, &ps[0]),
+                    w(self.draw_sets[i][1], 0, T::COMBINED_IMAGE_SAMPLER, &cs),
+                    w(self.draw_sets[i][1], 1, T::COMBINED_IMAGE_SAMPLER, &ps[1]),
                     w(self.probe_sets[i], 0, T::COMBINED_IMAGE_SAMPLER, &fs),
                 ];
                 gpu.device.update_descriptor_sets(&writes, &[]);
@@ -646,17 +793,17 @@ impl Sky {
         }
     }
 
-    /// Tempo de GPU medido (timestamps) das montagens de um quadro já terminado, com as linhas que
-    /// ele montou: corrige o custo estimado por linha (média geométrica móvel). As duas montagens
-    /// rodam concorrentes (sem barreira entre elas), então só a soma é medida; com as duas no mesmo
-    /// quadro, a correção vai para as duas.
-    pub fn feedback(&mut self, rows: (u32, u32), ms: f32) {
-        let pred = self.ms_per_row[0] * rows.0 as f64 + self.ms_per_row[1] * rows.1 as f64;
+    /// Tempo de GPU medido (timestamps) das montagens de um quadro já terminado, com o trabalho que
+    /// ele fez: corrige o custo estimado por unidade (média geométrica móvel). As montagens rodam
+    /// concorrentes (sem barreira entre elas), então só a soma é medida; com mais de uma no mesmo
+    /// quadro, a correção vai para todas.
+    pub fn feedback(&mut self, work: [u32; 3], ms: f32) {
+        let pred: f64 = (0..3).map(|i| self.ms_per_row[i] * work[i] as f64).sum();
         if pred <= 0.0 || !(ms > 0.0) {
             return;
         }
         let k = (ms as f64 / pred).clamp(0.1, 10.0).sqrt();
-        for (i, &r) in [rows.0, rows.1].iter().enumerate() {
+        for (i, &r) in work.iter().enumerate() {
             if r > 0 {
                 self.ms_per_row[i] = (self.ms_per_row[i] * k).clamp(1e-6, 10.0);
             }
@@ -748,36 +895,80 @@ impl Sky {
             }
         }
 
-        // ---- Orçamento: montagens urgentes vão inteiras; as outras andam no máximo
-        // total/update_frames linhas por quadro e, juntas, custam ~budget_ms (custo por linha estimado
-        // pelos timestamps dos quadros anteriores, ver `feedback`), repartido na proporção do custo que
-        // falta a cada uma (terminam juntas). Mínimo de 8 linhas (um grupo de trabalho) por quadro.
-        {
-            let fast_f = if rep.field_urgent { field_rows.1 } else { (n + 2).div_ceil(frames).min(field_rows.1) };
-            let fast_c = if rep.cube_urgent { cube_rows.1 } else { (6 * f).div_ceil(frames).min(cube_rows.1) };
-            let need_f = if rep.field_urgent { 0.0 } else { self.ms_per_row[0] * field_rows.1 as f64 };
-            let need_c = if rep.cube_urgent { 0.0 } else { self.ms_per_row[1] * cube_rows.1 as f64 };
-            let urgent_ms = if rep.field_urgent { self.ms_per_row[0] * field_rows.1 as f64 } else { 0.0 }
-                + if rep.cube_urgent { self.ms_per_row[1] * cube_rows.1 as f64 } else { 0.0 };
-            let budget = (t.budget_ms as f64 - urgent_ms).max(0.0);
-            let rows_for = |need: f64, other: f64, per_row: f64, left: u32, fast: u32| -> u32 {
-                if left == 0 {
-                    return 0;
-                }
-                let share = if need + other > 0.0 { budget * need / (need + other) } else { budget };
-                let r = ((share / per_row.max(1e-9)) as u32 / 8 * 8).max(8);
-                r.min(fast).min(left)
-            };
-            if !rep.field_urgent {
-                field_rows.1 = rows_for(need_f, need_c, self.ms_per_row[0], field_rows.1, fast_f);
+        // ---- Mapa de detalhe: só quando o texel do cubemap (~2/F rad no centro da face) passa de
+        // `patch_px` pixels. Nunca urgente: enquanto não há um válido, o cubemap é desenhado. Vista
+        // nova: prévias (texel PATCH_PREVIEW ×, depois metade...), a resolução cheia do zero, depois as
+        // montagens acumuladas.
+        let mut patch_tiles = (0u32, 0u32);
+        let mut patch_n_prev = 0u32;
+        let patch_on = inp.unresolved && self.table_set && t.patch_px > 0.0 && inp.focal * 2.0 / f as f32 > t.patch_px;
+        if patch_on {
+            let key = CubeKey { dust: inp.dust, step_scale: inp.step_scale, table_ver: self.table_ver, max_steps: t.max_steps };
+            let fresh = |cam: DVec3, m_lim: f32| CubeSnap { cam, m_lim, key, n: 1, frame, time: Instant::now() };
+            // Mesmas regras do cubemap: salto grande invalida (não desenha), passo pequeno recomeça.
+            let stale = |s: &CubeSnap| s.key != key || (inp.cam - s.cam).length() > 0.5 * dref || (inp.m_lim - s.m_lim).abs() > 1.0;
+            if self.patch_snap.is_some_and(|(s, _)| stale(&s)) {
+                self.patch_snap = None;
             }
-            if !rep.cube_urgent {
-                cube_rows.1 = rows_for(need_c, need_f, self.ms_per_row[1], cube_rows.1, fast_c);
+            if let Some(b) = &self.patch_build {
+                if stale(&b.snap) || (inp.m_lim - b.snap.m_lim).abs() > 0.25 || !b.view.fits(inp) {
+                    self.patch_build = None;
+                }
+            }
+            if self.patch_build.is_none() {
+                let full = self.patch_dim;
+                self.patch_build = match self.patch_snap {
+                    Some((s, v)) if v.fits(inp) && (inp.cam - s.cam).length() <= t.move_frac as f64 * dref && (inp.m_lim - s.m_lim).abs() <= 5e-3 => {
+                        if v.coarse > 1 {
+                            Some(PatchBuild { snap: fresh(s.cam, s.m_lim), view: PatchView::new(inp, full, t.patch_px, v.coarse / 2), n_prev: 0, tiles_done: 0 })
+                        } else {
+                            (s.n < t.accum_max.max(1)).then(|| {
+                                let mut snap = fresh(s.cam, s.m_lim);
+                                snap.n = s.n + 1;
+                                snap.time = s.time;
+                                snap.frame = s.frame;
+                                PatchBuild { snap, view: v, n_prev: s.n, tiles_done: 0 }
+                            })
+                        }
+                    }
+                    _ => Some(PatchBuild { snap: fresh(inp.cam, inp.m_lim), view: PatchView::new(inp, full, t.patch_px, PATCH_PREVIEW), n_prev: 0, tiles_done: 0 }),
+                };
+            }
+            if let Some(b) = &self.patch_build {
+                patch_tiles = (b.tiles_done, b.view.tiles() - b.tiles_done);
+                patch_n_prev = b.n_prev;
+            }
+        } else {
+            self.patch_build = None;
+        }
+
+        // ---- Orçamento: montagens urgentes vão inteiras; as outras andam no máximo
+        // total/update_frames unidades (linhas; blocos 8×8 no mapa de detalhe) por quadro e, juntas,
+        // custam ~budget_ms (custo por unidade estimado pelos timestamps dos quadros anteriores, ver
+        // `feedback`), repartido na proporção do custo que falta a cada uma (terminam juntas). Mínimo
+        // por quadro: 8 linhas (um grupo de trabalho) ou 16 blocos.
+        {
+            let per_row = self.ms_per_row;
+            let urgent = [rep.field_urgent, rep.cube_urgent, false];
+            let total = [n + 2, 6 * f, self.patch_build.as_ref().map_or(0, |b| b.view.tiles())];
+            let grain = [8, 8, 16];
+            let rows = [&mut field_rows.1, &mut cube_rows.1, &mut patch_tiles.1];
+            let need: Vec<f64> = (0..3).map(|i| if urgent[i] { 0.0 } else { per_row[i] * *rows[i] as f64 }).collect();
+            let urgent_ms: f64 = (0..3).filter(|&i| urgent[i]).map(|i| per_row[i] * *rows[i] as f64).sum();
+            let need_all: f64 = need.iter().sum();
+            let budget = (t.budget_ms as f64 - urgent_ms).max(0.0);
+            for i in 0..3 {
+                if urgent[i] || *rows[i] == 0 {
+                    continue;
+                }
+                let share = if need_all > 0.0 { budget * need[i] / need_all } else { budget };
+                let r = ((share / per_row[i].max(1e-9)) as u32 / grain[i] * grain[i]).max(grain[i]);
+                *rows[i] = r.min(total[i].div_ceil(frames)).min(*rows[i]);
             }
         }
 
         unsafe {
-            let work = field_rows.1 > 0 || cube_rows.1 > 0;
+            let work = field_rows.1 > 0 || cube_rows.1 > 0 || patch_tiles.1 > 0;
             if work {
                 // WAR/WAW: leituras dos quadros anteriores (VS/FS/CS) e escritas anteriores.
                 let mb = [vk::MemoryBarrier2::default()
@@ -853,6 +1044,39 @@ impl Sky {
                     self.cube_build = None;
                 }
             }
+            if patch_tiles.1 > 0 {
+                let back = 1 - self.patch_front;
+                let b = self.patch_build.as_mut().unwrap();
+                let p = &b.snap;
+                #[repr(C)]
+                #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+                struct PatchPush {
+                    cam: [f32; 4],
+                    run: [f32; 4],
+                    misc: [u32; 4],
+                    rot: [[f32; 4]; 3],
+                }
+                let r = b.view.view.transpose(); // câmera do mapa → mundo
+                let (w, h) = b.view.dim;
+                let push = PatchPush {
+                    cam: [p.cam.x as f32, p.cam.y as f32, p.cam.z as f32, p.m_lim],
+                    run: [patch_tiles.0 as f32, patch_tiles.1 as f32, w as f32, p.key.step_scale],
+                    misc: [p.key.max_steps.max(8), p.key.dust as u32, patch_n_prev, patch_n_prev],
+                    rot: [r.x_axis.extend(b.view.ext[0]).into(), r.y_axis.extend(b.view.ext[1]).into(), r.z_axis.extend(h as f32).into()],
+                };
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.patch_pipe);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.patch_pl, 0, &[self.patch_comp_sets[back]], &[]);
+                d.cmd_push_constants(cmd, self.patch_pl, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                // Um grupo por bloco; grade 2D só para não passar do limite de grupos por eixo.
+                let gx = patch_tiles.1.min(65535);
+                d.cmd_dispatch(cmd, gx, patch_tiles.1.div_ceil(gx), 1);
+                b.tiles_done += patch_tiles.1;
+                if b.tiles_done >= b.view.tiles() {
+                    self.patch_snap = Some((b.snap, b.view));
+                    self.patch_front = back;
+                    self.patch_build = None;
+                }
+            }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, qpool, q_cube);
             if work {
                 let mb = [vk::MemoryBarrier2::default()
@@ -871,6 +1095,16 @@ impl Sky {
             rep.cube_age_ms = s.time.elapsed().as_secs_f32() * 1e3;
             rep.cube_accum = s.n;
         }
+        // Acumuladas: o menor entre o cubemap e o mapa de detalhe (quando ele é usado). O mapa conta
+        // 0 enquanto é prévia ou enquanto uma montagem do zero (vista nova) está em andamento.
+        self.patch_draw = if patch_on { self.patch_snap.map(|(_, v)| v) } else { None };
+        if patch_on {
+            let replacing = self.patch_build.as_ref().is_some_and(|b| b.n_prev == 0);
+            let n = self.patch_snap.map_or(0, |(s, v)| if v.coarse > 1 || replacing { 0 } else { s.n });
+            rep.cube_accum = rep.cube_accum.min(n);
+        }
+        rep.patch_res = self.patch_draw.map_or([0, 0], |v| [v.dim.0, v.dim.1]);
+        rep.work = [field_rows.1, cube_rows.1, patch_tiles.1];
         rep.bytes = self.bytes();
         rep.cube_res = self.res.2;
         rep
@@ -878,30 +1112,28 @@ impl Sky {
 
     /// Passe de tela cheia da luz não resolvida (dentro do dynamic rendering do alvo HDR).
     pub fn draw_unresolved(&self, gpu: &Gpu, cmd: vk::CommandBuffer, view: &Mat3, focal: f32, w: f32, h: f32, exposure: f32) {
-        // câmera -> mundo = transposta de view (rotação).
+        // câmera -> mundo = transposta de view (rotação); câmera -> câmera do mapa de detalhe.
         let m = view.transpose();
-        let push: [f32; 16] = [
-            m.x_axis.x,
-            m.x_axis.y,
-            m.x_axis.z,
-            0.0,
-            m.y_axis.x,
-            m.y_axis.y,
-            m.y_axis.z,
-            0.0,
-            m.z_axis.x,
-            m.z_axis.y,
-            m.z_axis.z,
-            0.0,
-            focal,
-            0.5 * w,
-            0.5 * h,
-            exposure,
+        // q3 = (1/tangentes, texels usados); 1/texels da imagem nos .w de q0, q1 (a prévia usa um canto).
+        let (q, q3) = match self.patch_draw {
+            Some(v) => (v.view * m, [1.0 / v.ext[0], 1.0 / v.ext[1], v.dim.0 as f32, v.dim.1 as f32]),
+            None => (Mat3::IDENTITY, [0.0; 4]),
+        };
+        let inv = [1.0 / self.patch_dim.0.max(1) as f32, 1.0 / self.patch_dim.1.max(1) as f32];
+        let push: [[f32; 4]; 8] = [
+            m.x_axis.extend(0.0).into(),
+            m.y_axis.extend(0.0).into(),
+            m.z_axis.extend(0.0).into(),
+            [focal, 0.5 * w, 0.5 * h, exposure],
+            q.x_axis.extend(inv[0]).into(),
+            q.y_axis.extend(inv[1]).into(),
+            q.z_axis.extend(0.0).into(),
+            q3,
         ];
         let d = &gpu.device;
         unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw_pipe);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw_pl, 0, &[self.cube_draw_sets[self.cube_front]], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw_pl, 0, &[self.draw_sets[self.cube_front][self.patch_front]], &[]);
             d.cmd_push_constants(cmd, self.draw_pl, vk::ShaderStageFlags::FRAGMENT, 0, bytemuck::bytes_of(&push));
             d.cmd_draw(cmd, 3, 1, 0, 0);
         }
@@ -959,13 +1191,14 @@ impl Sky {
             for i in 0..2 {
                 self.field[i].destroy(gpu);
                 self.cube[i].destroy(gpu);
+                self.patch[i].destroy(gpu);
             }
             self.faint.destroy(gpu);
             d.destroy_sampler(self.sampler, None);
-            for p in [self.field_pipe, self.cube_pipe, self.draw_pipe, self.probe_pipe] {
+            for p in [self.field_pipe, self.cube_pipe, self.patch_pipe, self.draw_pipe, self.probe_pipe] {
                 d.destroy_pipeline(p, None);
             }
-            for l in [self.field_pl, self.cube_pl, self.draw_pl, self.probe_pl] {
+            for l in [self.field_pl, self.cube_pl, self.patch_pl, self.draw_pl, self.probe_pl] {
                 d.destroy_pipeline_layout(l, None);
             }
             for l in [self.field_sample_layout, self.field_store_layout, self.cube_comp_set_layout, self.cube_draw_set_layout, self.probe_set_layout] {

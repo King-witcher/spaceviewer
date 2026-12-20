@@ -18,9 +18,9 @@ layout(location = 0) flat out StaticV v_k;
 void main() {
     PointDraw D = PD.d[gl_DrawID];
     StaticStar s;
-    // Estrela do prefixo brilhante que precisa do passe brilhante (grande, com PSF do instrumento ou
-    // comprimida): quem desenha é star_bright. Fora do prefixo (bright_count subestimado) fica aqui
-    // mesmo, só com o núcleo, limitada ao tamanho máximo de ponto.
+    // Estrela do prefixo brilhante que precisa do passe brilhante (acima de E0, recebe a PSF do
+    // instrumento): quem desenha é star_bright. Fora do prefixo (bright_count subestimado) fica aqui
+    // mesmo, só com o núcleo fraco (splat 2×2).
     if (!eval_static_star(in_pos, in_packed, D.a, D.b, s) || (needs_bright(s.energy, s.half_side) && uint(gl_VertexIndex) < floatBitsToUint(D.b.w))) {
         gl_Position = CULL_POS;
         gl_PointSize = 1.0;

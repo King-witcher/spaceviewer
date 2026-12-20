@@ -1,25 +1,29 @@
-// PSF do modo OLHO (e a compressão comum) no PASSE BRILHANTE (star_bright.* e near.*): só o
-// prefixo brilhante dos chunks e a lista near passam por aqui. A energia se conserva: cada parte é
-// normalizada exatamente (soma sobre a grade de pixels). O modo telescópio usa a PSF física de
-// psf.glsl.
+// PSF do modo OLHO no PASSE BRILHANTE (star_bright.* e near.*): só o prefixo brilhante dos chunks e
+// a lista near passam por aqui. A energia se conserva: cada parte é normalizada exatamente (soma
+// sobre a grade de pixels). O modo telescópio usa a PSF física de psf.glsl.
 //
-// Divisão da energia RGB FÍSICA E da estrela (a compressão vem depois, em fx_split), com x =
-// excesso relativo sobre a saturação, x = max(0, 1 − E0/E_max) (E0 = Tuning::fx_start·S, E_max =
-// canal mais forte):
+// Divisão da energia RGB E da estrela pelas frações físicas, com x = excesso relativo sobre o
+// limiar, x = max(0, 1 − E0/E_max) (E0 = Tuning::fx_start, branco = 1; E_max = canal mais forte):
 //   agulhas : E·φ_r·x       (coroa ciliar)
 //   anel    : E·φ_g·x       (halo lenticular)
-//   núcleo  : E·(1 − (φ_r + φ_g)·x)   (o kernel do modo ativo, common.glsl, sem mudança)
-// Estrela não saturada (E_max ≤ E0) fica só com o núcleo; a fração cresce só com o excesso, então o
-// núcleo continua compacto.
+//   núcleo  : E·(1 − (φ_r + φ_g)·x)   (PSF do olho, psf.glsl, misturada ao núcleo fraco até 4·E0)
+// Estrela abaixo de E0 fica só com o núcleo; a fração cresce só com o excesso.
 //
-// AGULHA: semirreta a partir do centro na direção u, densidade linear por canal
-//   ρ_c(r) = 1/((r + r0_c)² N_c)  em [a, ℓ_c],   N_c = 1/(a + r0_c) − 1/(ℓ_c + r0_c)
-// r0_c = r0·λ_c/λ_G (o vermelho vai mais longe). ℓ_c: onde o pixel cairia abaixo do corte U.fx1.w,
-// ℓ_c ≈ sqrt(E_c (a + r0_c)/corte) − r0_c, limitado a a + U.fx2.w e multiplicado pelo fator de
-// comprimento da agulha. Amostragem exata: no eixo maior da direção (p), cada coluna recebe a
-// integral exata de ρ no trecho de r que ela cobre; no eixo menor (q), uma caixa de 1 px (cobertura
-// por área, soma exatamente 1). Com rastro T (px): a caixa do eixo menor alarga para
-// 1 + |T_q − T_p·u_q/u_p| e a janela da coluna para 1 + |T_p| (média), mesma energia.
+// AGULHA (coroa ciliar: difração nas fibras do cristalino; Simpson 1953, van den Berg et al. 2005,
+// Ritschel et al. 2009): CUNHA fina a partir do centro na direção u, densidade linear por canal
+//   ρ_c(r) = [f_c(r) − f_c(ℓ_c)] / N_c  em [0, ℓ_c],  f_c(r) = 1/(r + r0_c)² − 1/(r + L_c)²
+// (N_c = ∫ em [0, ℓ_c], fechada; só [a, ℓ_c] é desenhado, o começo vai ao núcleo): 1/θ² perto
+// do centro, 1/θ³ além da escala da coroa L_c
+// (FX_CORONA_L raios do anel lenticular: a coroa ciliar fica dentro de poucos graus, Simpson) e
+// ZERO na ponta (sem degrau); r0_c, L_c ∝ λ_c (o ângulo de difração cresce com λ: pontas um pouco
+// mais vermelhas). A largura cresce com r (cunha de abertura FX_NEEDLE_SPREAD rad), então a agulha
+// se abre e some no véu de ofuscamento em vez de seguir como um fio até a borda da tela; estrelas
+// mais brilhantes têm agulhas mais longas. ℓ_c: onde o pixel cairia abaixo do corte U.fx1.w
+// (fx_ray_len), limitado a a + U.fx2.w, × o fator de comprimento da agulha.
+// Amostragem exata: no eixo maior da direção (p), cada coluna recebe a integral exata de ρ no trecho
+// de r que ela cobre; no eixo menor (q), uma caixa de largura w ≥ 1 px (cobertura por área, soma
+// exatamente 1). Com rastro T (px): a caixa alarga mais |T_q − T_p·u_q/u_p| e a janela da coluna
+// para 1 + |T_p| (média), mesma energia.
 //
 // ANEL: gaussiana radial em torno de R_c = R·λ_c/λ_G (anel vermelho por fora), σ_c = largura·R_c
 // (≥ 1.5 px), truncada em ±3.5σ (menos o valor na borda), normalizada analiticamente; com rastro,
@@ -37,9 +41,12 @@ const vec3 FX_LAMBDA = vec3(611.4, 549.1, 464.3) / 549.1;
 // Cantos dos dois triângulos de uma parte (TRIANGLE_LIST, 6 vértices por parte).
 const vec2 FX_CORNERS[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0));
 const float FX_RING_K = 3.5;
+// Agulhas: abertura (rad) da cunha e escala da coroa (raios do anel lenticular).
+const float FX_NEEDLE_SPREAD = 0.02;
+const float FX_CORONA_L = 1.5;
 
 // Dados flat de uma parte do passe brilhante.
-//   parte 0 (núcleo + difuso): a = (centro xy, rastro xy), b = (energia rgb do difuso, 1 se comprimida), c = (meio-lado do núcleo, 0, 0, 0)
+//   parte 0 (núcleo + difuso): a = (centro xy, rastro xy), b = (energia rgb do difuso, 0), c = (alcance e fração no splat da PSF do olho, eye_setup; 0, 0)
 //   raio:                      a = (centro xy, rastro xy), b = (energia rgb do raio, início a), c = (direção xy, fator de comprimento, r0)
 struct FxV {
     vec4 a;
@@ -68,21 +75,15 @@ void fx_ring_shape(out vec3 R, out vec3 sg, out vec3 r1, out vec3 r2, out float 
 // Frações (raios, difuso) da energia da estrela, pelo excesso sobre E0. Uma parte cujo pixel mais
 // claro (canal mais forte) ficaria abaixo do limiar de visibilidade U.fx3.z não é desenhada: a
 // energia dela fica no núcleo. A mesma função em todas as partes da estrela (VS), então a divisão é
-// coerente. A CPU (Renderer::fx_ubo) inverte estas mesmas fórmulas para achar o menor E_max com
-// algum efeito visível e usa esse valor como limiar do passe brilhante (U.fx0.z): abaixo dele a
-// estrela vai pelo caminho normal (pontos), que dá exatamente o mesmo núcleo.
-// `emax` = canal mais forte da energia FÍSICA (dá a fração); a visibilidade usa a energia que se
-// desenha em cada efeito, fx_c2(emax·f) (= emax·f no modo fiel).
-float fx_c2(float em);
-
+// coerente. `emax` = canal mais forte da energia da estrela.
 vec2 fx_fractions(float emax) {
-    if (fx_mode() != 2 || !(emax > U.fx0.y)) {
+    if (!(emax > U.fx0.y)) {
         return vec2(0.0);
     }
     vec2 f = U.fx1.xy * (1.0 - U.fx0.y / emax);
     float cut = U.fx3.z;
     // Agulha média: pico ≈ E_agulhas/(n·r0) no início (cota superior: ignora o início a > 0).
-    if (fx_c2(emax * f.x) / (max(U.fx1.z, 1.0) * U.fx2.x) < cut) {
+    if (emax * f.x / (max(U.fx1.z, 1.0) * U.fx2.x) < cut) {
         f.x = 0.0;
     }
     if (f.y > 0.0) {
@@ -90,7 +91,7 @@ vec2 fx_fractions(float emax) {
         vec3 R, sg, r1, r2, N;
         float c;
         fx_ring_shape(R, sg, r1, r2, c, N);
-        float peak = fx_c2(emax * f.y) * (1.0 - c) / N.b;
+        float peak = emax * f.y * (1.0 - c) / N.b;
         if (peak < cut) {
             f.y = 0.0;
         }
@@ -98,54 +99,20 @@ vec2 fx_fractions(float emax) {
     return f;
 }
 
-// Compressão (FrameParams::compression; joelho K = U.fx0.w, 3e38 no modo fiel), pelo canal mais
-// forte, todos os canais na mesma razão (a cor não muda). Contínuas, C¹, monótonas, ≤ E:
-//   núcleo : C1(E) = K·(1 + ln(E/K))
-//   efeitos: C2(E) = K·(1 + ln(E/K)/2)², aplicada à energia de CADA efeito (raios, difuso): mais
-//            suave que C1 (C2 ≥ C1), e √C2 cresce linearmente com ln E, então o comprimento dos
-//            raios (∝ √energia até o corte) cresce com ln E.
-float fx_c1(float em) {
-    float k = U.fx0.w;
-    return em > k ? k * (1.0 + log(em / k)) : em;
-}
-
-float fx_c2(float em) {
-    float k = U.fx0.w;
-    float y = 1.0 + 0.5 * log(em / k);
-    return em > k ? k * y * y : em;
-}
-
-// Divisão da energia física `e` de uma estrela do passe brilhante em núcleo / raios / difuso, já
-// comprimidas. A fração (fx_fractions) vem da energia FÍSICA (o quanto a estrela passa da
-// saturação); o núcleo é comprimido por C1 e raios / difuso, cada um, por C2. No modo fiel a soma
-// é exata (C1 = C2 = identidade); no comprimido não é física, mas é determinística, monótona em E
-// e fica entre C1(E) (C1 subaditiva, C2 ≥ C1) e E.
+// Divisão da energia `e` de uma estrela do passe brilhante (olho) em núcleo / raios / difuso pelas
+// frações físicas (fx_fractions); a soma é exata.
 struct FxSplit {
     vec3 core;
     vec3 rays;
     vec3 glow;
-    bool compressed;
 };
-
-// e · C(e_max)/e_max (a mesma razão em todos os canais).
-vec3 fx_scale_c1(vec3 e) {
-    float m = max3(e);
-    return m > 0.0 ? e * (fx_c1(m) / m) : e;
-}
-
-vec3 fx_scale_c2(vec3 e) {
-    float m = max3(e);
-    return m > 0.0 ? e * (fx_c2(m) / m) : e;
-}
 
 FxSplit fx_split(vec3 e) {
     FxSplit s;
-    float em = max3(e);
-    vec2 fr = fx_fractions(em);
-    s.core = fx_scale_c1(e * (1.0 - fr.x - fr.y));
-    s.rays = fx_scale_c2(e * fr.x);
-    s.glow = fx_scale_c2(e * fr.y);
-    s.compressed = em > U.fx0.w;
+    vec2 fr = fx_fractions(max3(e));
+    s.core = e * (1.0 - fr.x - fr.y);
+    s.rays = e * fr.x;
+    s.glow = e * fr.y;
     return s;
 }
 
@@ -161,13 +128,80 @@ vec3 fx_erf(vec3 x) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// PSF do olho (src/eye.rs): ofuscamento da CIE em pixels. Parte interna (ρ ≲ 2.5 px) num splat
+// compacto (gaussiana σ_g ⊗ tenda, psf.glsl), externa p(ρ)·W(ρ) por pixel até o alcance.
+// U.eye[0] = (F_in, σ_g, ln ρ0, 1/ln γ); U.eye[1] = (borda dos discos, k_min, C_out total, 0);
+// U.eye_tab[k] = (ln p(ρ_k) por px², C_out(ρ_k) = ∫₀^ρk p·W dA), ρ_k = ρ0·γ^k.
+// ---------------------------------------------------------------------------------------------
+const int EYE_TAB = 64;
+
+float eye_rho_k(int k) {
+    return exp(U.eye[0].z + float(k) / U.eye[0].w);
+}
+
+float eye_kf(float rho) {
+    return (log(max(rho, 1e-6)) - U.eye[0].z) * U.eye[0].w;
+}
+
+// Densidade (fração por px²) da PSF do olho a ρ px (interpolação log-log).
+float eye_p(float rho) {
+    float kf = clamp(eye_kf(rho), 0.0, float(EYE_TAB - 1));
+    int k0 = min(int(kf), EYE_TAB - 2);
+    return exp(mix(U.eye_tab[k0].x, U.eye_tab[k0 + 1].x, kf - float(k0)));
+}
+
+float eye_w(float rho) {
+    return smoothstep(0.5, 2.5, rho);
+}
+
+// Energia da parte externa até ρ.
+float eye_cout(float rho) {
+    float kf = eye_kf(rho);
+    if (kf <= 0.0) {
+        return 0.0;
+    }
+    kf = min(kf, float(EYE_TAB - 1));
+    int k0 = min(int(kf), EYE_TAB - 2);
+    return mix(U.eye_tab[k0].y, U.eye_tab[k0 + 1].y, kf - float(k0));
+}
+
+// Alcance (px) da parte externa para a energia em (canal mais forte): o primeiro ρ_k ≥ 2.5 px com
+// em·p(ρ_k) abaixo do corte, limitado ao alcance máximo.
+float eye_reach(float em) {
+    if (!(em > 0.0)) {
+        return 0.0;
+    }
+    float lc = log(U.fx1.w / em);
+    int lo = int(U.eye[1].y);
+    int hi = EYE_TAB - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (U.eye_tab[mid].x < lc) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return min(eye_rho_k(lo), U.fx2.w);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Raios
 // ---------------------------------------------------------------------------------------------
 
-// Comprimento ℓ_c por canal (px a partir do centro).
+// Escala da coroa (px, por canal, ∝ λ): FX_CORONA_L raios do anel lenticular.
+vec3 fx_corona_l() {
+    return FX_CORONA_L * U.fx2.y * FX_LAMBDA;
+}
+
+// Comprimento ℓ_c por canal (px a partir do centro): onde o pixel cairia abaixo do corte. Com
+// X = E_c r0_c/corte, o pixel vale ~X·corte/r² perto, /(abertura·r³) quando a cunha alarga e
+// ·2L/(abertura·r⁴) além da escala da coroa L: ℓ ≈ min(√X, ∛(X/abertura), ∜(2L·X/abertura)) − r0_c,
+// limitado ao alcance máximo, × o fator de comprimento lf.
 vec3 fx_ray_len(vec3 e, float a, float lf, float r0) {
     vec3 r0c = r0 * FX_LAMBDA;
-    vec3 l = sqrt(max(e, vec3(0.0)) * (a + r0c) / U.fx1.w) - r0c;
+    vec3 x = max(e, vec3(0.0)) * r0c / U.fx1.w;
+    vec3 l = min(min(sqrt(x), pow(x / FX_NEEDLE_SPREAD, vec3(1.0 / 3.0))), pow(2.0 * fx_corona_l() * x / FX_NEEDLE_SPREAD, vec3(0.25))) - r0c;
     l = min(l, vec3(a + U.fx2.w));
     return max(a + (l - a) * lf, vec3(a + 1.0));
 }
@@ -204,25 +238,44 @@ float fx_ray_start(float core_half, float a_min) {
     return max(U.fx3.x * core_half, a_min);
 }
 
-// Agulha (olho) com fração `frac` da energia dos raios é visível? Pico ≈ E_agulha/(a + r0) (cota
-// inferior do primeiro pixel). A mesma expressão em fx_ray_vertex e em fx_hidden_frac.
+// Agulha (olho) com fração `frac` da energia dos raios é visível? Valor no começo dela (r = a)
+// ≈ E_agulha·r0/(a + r0)² (perfil normalizado a partir do centro). A mesma expressão em
+// fx_ray_vertex e em fx_hidden.
 bool fx_needle_visible(float e_rays_max, float frac, float a) {
-    return e_rays_max * frac >= U.fx3.z * (a + U.fx2.x);
+    float r0 = U.fx2.x;
+    return e_rays_max * frac * r0 >= U.fx3.z * (a + r0) * (a + r0);
 }
 
-// Fração da energia dos raios que cai em agulhas invisíveis (só olho): elas não são desenhadas e a
-// energia delas vai para o núcleo (parte 0), então a soma continua exata.
-float fx_hidden_frac(float e_rays_max, float a) {
-    if (fx_mode() != 2 || !(e_rays_max > 0.0)) {
-        return 0.0;
+// ∫ de x a ℓ de f_c(r) − f_c(ℓ) (perfil da agulha sem normalização), forma estável.
+vec3 fx_needle_int(vec3 x, vec3 l, vec3 r0c, vec3 L) {
+    vec3 fl = 1.0 / ((l + r0c) * (l + r0c)) - 1.0 / ((l + L) * (l + L));
+    return (l - x) * (1.0 / ((x + r0c) * (l + r0c)) - 1.0 / ((x + L) * (l + L)) - fl);
+}
+
+// Fração (por canal) da energia dos raios que NÃO é desenhada e vai para o núcleo (parte 0), para a
+// soma continuar exata: as agulhas invisíveis inteiras e, nas visíveis, o trecho r < a (a agulha
+// nasce no centro; o começo fica dentro do núcleo ou do disco resolvido). Os mesmos parâmetros por
+// agulha de fx_ray_vertex (fx_ray_params com a mesma semente; as duas agulhas de um par são iguais).
+vec3 fx_hidden(vec3 e_rays, float a, uint seed) {
+    if (!(max3(e_rays) > 0.0)) {
+        return vec3(0.0);
     }
-    int half_n = max(fx_rays() / 2, 1);
-    float h = 0.0;
-    for (int i = 0; i < half_n; i++) {
-        float fi = fx_eye_frac(i);
-        if (!fx_needle_visible(e_rays_max, fi, a)) {
-            h += 2.0 * fi;
+    int n = fx_rays();
+    int half_n = max(n / 2, 1);
+    vec3 r0c = U.fx2.x * FX_LAMBDA;
+    vec3 L = fx_corona_l();
+    vec3 h = vec3(0.0);
+    for (int j = 0; j < half_n; j++) {
+        vec2 dir;
+        float frac;
+        float lf;
+        fx_ray_params(seed, j, n, dir, frac, lf);
+        if (!fx_needle_visible(max3(e_rays), frac, a)) {
+            h += 2.0 * frac;
+            continue;
         }
+        vec3 l = fx_ray_len(e_rays * frac, a, lf, U.fx2.x);
+        h += 2.0 * frac * (1.0 - fx_needle_int(vec3(a), l, r0c, L) / fx_needle_int(vec3(0.0), l, r0c, L));
     }
     return h;
 }
@@ -240,13 +293,7 @@ vec3 fx_ray_eval(vec2 frag, FxV v) {
     float Tm = sw ? T.y : T.x;
     float Tq = sw ? T.x : T.y;
     float s = uq / um;
-    // Eixo menor: caixa de largura w (1 px, alargada pela componente do rastro que tira a linha do lugar).
-    float w = 1.0 + abs(Tq - s * Tm);
-    float cross_w = clamp(0.5 * (w + 1.0) - abs(Q - P * s), 0.0, 1.0) / w;
-    if (!(cross_w > 0.0)) {
-        return vec3(0.0);
-    }
-    // Eixo maior: integral exata de ρ no trecho de r coberto pela coluna (alargada por |T_p|).
+    // Trecho de r coberto pela coluna (alargada por |T_p|).
     float hm = 0.5 * abs(Tm);
     float r1 = (P - 0.5 - hm) / um;
     float r2 = (P + 0.5 + hm) / um;
@@ -254,24 +301,35 @@ vec3 fx_ray_eval(vec2 frag, FxV v) {
     float r0 = v.c.w;
     vec3 r0c = r0 * FX_LAMBDA;
     vec3 l = fx_ray_len(v.b.rgb, a, v.c.z, r0);
+    // Eixo menor: caixa de largura w = 1 px + a componente do rastro que tira a linha do lugar + a
+    // abertura da cunha (FX_NEEDLE_SPREAD·r, em unidades da coluna).
+    float rm = clamp(0.5 * (r1 + r2), a, max3(l));
+    float w = 1.0 + abs(Tq - s * Tm) + FX_NEEDLE_SPREAD * rm / abs(um);
+    float cross_w = clamp(0.5 * (w + 1.0) - abs(Q - P * s), 0.0, 1.0) / w;
+    if (!(cross_w > 0.0)) {
+        return vec3(0.0);
+    }
+    // Eixo maior: integral exata de ρ_c no trecho.
     vec3 lo = clamp(vec3(min(r1, r2)), vec3(a), l);
     vec3 hi = clamp(vec3(max(r1, r2)), vec3(a), l);
-    vec3 I = (hi - lo) / ((lo + r0c) * (hi + r0c));
-    vec3 N = (l - a) / ((a + r0c) * (l + r0c));
+    vec3 L = fx_corona_l();
+    vec3 fl = 1.0 / ((l + r0c) * (l + r0c)) - 1.0 / ((l + L) * (l + L));
+    vec3 I = (hi - lo) * (1.0 / ((lo + r0c) * (hi + r0c)) - 1.0 / ((lo + L) * (hi + L)) - fl);
+    vec3 N = fx_needle_int(vec3(0.0), l, r0c, L);
     return v.b.rgb * (I / N) * (cross_w / (1.0 + 2.0 * hm));
 }
 
-// Geometria (VS): retângulo orientado que cobre o raio, com folga para o rastro.
+// Geometria (VS): retângulo orientado que cobre o raio, com folga para o rastro e a cunha.
 vec2 fx_ray_corner(FxV v, vec2 corner) {
     float a = v.b.w;
     vec3 l = fx_ray_len(v.b.rgb, a, v.c.z, v.c.w);
-    float lmax = max(l.r, max(l.g, l.b));
+    float lmax = max3(l);
     vec2 u = v.c.xy;
     vec2 n = vec2(-u.y, u.x);
     float tl = length(v.a.zw);
     float r = corner.x < 0.0 ? a - 1.5 - 0.5 * tl : lmax + 1.5 + 0.5 * tl;
-    // Os pixels com valor ficam a ≤ |u_m|·(w + 1)/2 ≤ 1 + |T|/2 da linha (fx_ray_eval).
-    float hw = 1.05 + 0.5 * tl;
+    // Os pixels com valor ficam a ≤ |u_m|·(w + 1)/2 da linha (fx_ray_eval).
+    float hw = 1.05 + 0.5 * tl + 0.5 * FX_NEEDLE_SPREAD * (lmax + 1.5);
     return v.a.xy + u * r + n * (corner.y * hw);
 }
 
@@ -292,15 +350,12 @@ void fx_ring_shape(out vec3 R, out vec3 sg, out vec3 r1, out vec3 r2, out float 
     N = 2.0 * PI * (sg * sg * (g1 - g2) + R * sg * 1.25331414 * erfd) - c * PI * (r2 * r2 - r1 * r1);
 }
 
-// Alcance (px) do difuso a partir do centro.
-float fx_glow_reach(vec3 e) {
-    if (fx_mode() == 2) {
-        vec3 R, sg, r1, r2, N;
-        float c;
-        fx_ring_shape(R, sg, r1, r2, c, N);
-        return max(r2.r, max(r2.g, r2.b)) + 1.0;
-    }
-    return 0.0;
+// Alcance (px) do difuso (anel) a partir do centro.
+float fx_glow_reach() {
+    vec3 R, sg, r1, r2, N;
+    float c;
+    fx_ring_shape(R, sg, r1, r2, c, N);
+    return max(r2.r, max(r2.g, r2.b)) + 1.0;
 }
 
 vec3 fx_glow_eval(vec2 frag, FxV v) {
@@ -329,14 +384,15 @@ vec3 fx_glow_eval(vec2 frag, FxV v) {
 // ---------------------------------------------------------------------------------------------
 
 // Cota superior (px, a partir do centro do rastro) de tudo o que a estrela desenha no passe
-// brilhante: núcleo, difuso e raios, e se ela tem raios. Usada só por star_bright_cull.comp para não
-// desenhar estrelas cujo efeito todo fica fora da tela (não é classificação: fora da tela nada se
-// perde) e para pôr no draw dos raios só as estrelas que têm raios.
+// brilhante do olho: núcleo (PSF do olho), anel e agulhas, e se ela tem agulhas. Usada só por
+// star_bright_cull.comp para não desenhar estrelas cujo efeito todo fica fora da tela (não é
+// classificação: fora da tela nada se perde) e para pôr no draw dos raios só as estrelas que têm raios.
 float fx_reach_bound(vec3 energy, float core_half, float trail_len, out bool rays) {
     FxSplit sp = fx_split(energy);
-    float r = core_half;
+    // PSF do olho (cota: toda a energia do núcleo e dos raios).
+    float r = max(core_half, eye_reach(max3(sp.core + sp.rays)));
     if (max3(sp.glow) > 0.0) {
-        r = max(r, fx_glow_reach(sp.glow));
+        r = max(r, fx_glow_reach());
     }
     rays = max3(sp.rays) > 0.0;
     if (rays) {
@@ -353,7 +409,7 @@ uint fx_seed(vec3 p) {
 
 // Parte `part` (≥ 1: raio part − 1) de uma estrela com energia e (rgb), rastro px_open → px_now e
 // início `a` (fx_ray_start). Devolve false se o raio não se desenha (agulha invisível do olho, cuja
-// energia a parte 0 já somou ao núcleo via fx_hidden_frac); senão o vértice (px) e os dados flat.
+// energia a parte 0 já somou ao núcleo via fx_hidden); senão o vértice (px) e os dados flat.
 bool fx_ray_vertex(int part, vec2 corner, vec3 e, float frac_rays, vec2 px_open, vec2 px_now, float a, uint seed, out vec2 pos, out FxV v) {
     int n = fx_rays();
     vec2 dir;
@@ -362,7 +418,7 @@ bool fx_ray_vertex(int part, vec2 corner, vec3 e, float frac_rays, vec2 px_open,
     fx_ray_params(seed, part - 1, n, dir, frac, lf);
     v = fx_null();
     pos = vec2(0.0);
-    if (fx_mode() == 2 && !fx_needle_visible(max3(e) * frac_rays, frac, a)) {
+    if (!fx_needle_visible(max3(e) * frac_rays, frac, a)) {
         return false;
     }
     v.a = vec4(0.5 * (px_open + px_now), px_now - px_open);

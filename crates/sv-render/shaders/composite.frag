@@ -1,9 +1,9 @@
 #version 460
-// Composição: tonemap, OETF sRGB exata e dithering antes de quantizar em UNORM de 8 bits.
+// Composição: sensor linear com corte por canal no branco (1.0), OETF sRGB exata e dithering antes
+// de quantizar em UNORM de 8 bits.
 layout(set = 0, binding = 0) uniform sampler2D u_hdr;
 
 layout(push_constant) uniform Push {
-    uint tonemap; // 0 = clip por canal, 1 = preserva matiz
     uint dither;  // 0 / 1
     uint frame;
 } P;
@@ -25,9 +25,6 @@ uint pcg(uint v) {
 void main() {
     ivec2 ip = ivec2(gl_FragCoord.xy);
     vec3 c = max(texelFetch(u_hdr, ip, 0).rgb, 0.0);
-    if (P.tonemap == 1u) {
-        c /= max(1.0, max(c.r, max(c.g, c.b)));
-    }
     c = srgb_oetf(min(c, 1.0));
     if (P.dither != 0u) {
         // Ruído triangular de ±1 LSB (soma de dois uniformes de ±0.5 LSB), independente por

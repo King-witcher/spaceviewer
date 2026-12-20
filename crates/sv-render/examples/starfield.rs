@@ -3,16 +3,16 @@
 //! ```text
 //! cargo run -p sv-render --release --example starfield                      # interativo
 //! cargo run -p sv-render --release --example starfield -- --selftest        # energia/centróide
-//! cargo run -p sv-render --release --example starfield -- --screenshot out.png --frames 8 [--motion-blur] [--ui] [--kernel compact|gaussian]
-//! cargo run -p sv-render --release --example starfield -- --showcase out.png [--kernel …] [--trail PX --angle GRAUS] [--zoom 4]
-//! cargo run -p sv-render --release --example starfield -- --bench [--res 2560x1440] [--sizes 1,5,20] [--formats 32,16] [--kernels compact,gaussian]
+//! cargo run -p sv-render --release --example starfield -- --screenshot out.png --frames 8 [--motion-blur] [--ui] [--instrument telescope|eye]
+//! cargo run -p sv-render --release --example starfield -- --showcase out.png [--instrument …] [--trail PX --angle GRAUS] [--zoom 4]
+//! cargo run -p sv-render --release --example starfield -- --bench [--res 2560x1440] [--sizes 1,5,20] [--formats 32,16]
 //!                                                                 # SV_BENCH_DUST=1: com poeira
 //! cargo run -p sv-render --release --example starfield -- --sky-test all|field,stars,unres,cons
 //! cargo run -p sv-render --release --example starfield -- --sky-shots DIR  # SV_SHOTS=prefixos
-//! cargo run -p sv-render --release --example starfield -- --fx-shots DIR   # PSF do instrumento (SV_FX_MW, SV_FX_KERNEL)
+//! cargo run -p sv-render --release --example starfield -- --fx-shots DIR   # PSF do instrumento (SV_FX_MW)
 //! cargo run -p sv-render --release --example starfield -- --sky-bench [--res 2560x1440] [--frames 120]
 //! ```
-//! Nos modos automáticos a janela fica OCULTA. Kernel padrão: compact (tecla K alterna no modo interativo).
+//! Nos modos automáticos a janela fica OCULTA. Instrumento padrão: telescópio (tecla I alterna no modo interativo).
 
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use glam::{DVec3, Mat3, Vec3};
 use sv_core::{photometry, GpuStar, NearStar};
-use sv_render::{egui, Compression, FrameParams, HdrFormat, HdrImage, Instrument, Kernel, Renderer, RendererConfig, StarDraw, StarRange, Tonemap, UiFrame};
+use sv_render::{egui, FrameParams, HdrFormat, HdrImage, Instrument, Renderer, RendererConfig, StarDraw, StarRange, UiFrame};
 
 // ---------------------------------------------------------------------------------------------
 // Janela + renderer
@@ -69,11 +69,25 @@ fn m_lim_for(exposure_scale: f32, e_cut_v: f32) -> f32 {
     photometry::apparent_mag_from_irradiance(e_cut_v as f64 / exposure_scale as f64) as f32
 }
 
-fn parse_kernel(s: &str) -> Result<Kernel> {
+fn parse_instrument(s: &str) -> Result<Instrument> {
     match s {
-        "compact" | "c" => Ok(Kernel::Compact),
-        "gaussian" | "gauss" | "g" => Ok(Kernel::Gaussian),
-        _ => bail!("kernel desconhecido: {s} (use compact ou gaussian)"),
+        "telescope" | "telescopio" | "t" => Ok(Instrument::Telescope),
+        "eye" | "olho" | "e" => Ok(Instrument::Eye),
+        _ => bail!("instrumento desconhecido: {s} (use telescope ou eye)"),
+    }
+}
+
+fn instrument_name(i: Instrument) -> &'static str {
+    match i {
+        Instrument::Telescope => "telescópio",
+        Instrument::Eye => "olho",
+    }
+}
+
+fn toggle_instrument(i: Instrument) -> Instrument {
+    match i {
+        Instrument::Telescope => Instrument::Eye,
+        Instrument::Eye => Instrument::Telescope,
     }
 }
 
@@ -138,7 +152,7 @@ fn main() -> Result<()> {
     let sdl = sdl3::init().map_err(|e| anyhow!("SDL_Init: {e}"))?;
     let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
 
-    let kernel = val("--kernel").map(|s| parse_kernel(&s)).transpose()?.unwrap_or(Kernel::Compact);
+    let instrument = val("--instrument").map(|s| parse_instrument(&s)).transpose()?.unwrap_or(Instrument::Telescope);
     let code = if has("--selftest") {
         selftest::run(&video)?
     } else if let Some(which) = val("--sky-test") {
@@ -155,15 +169,19 @@ fn main() -> Result<()> {
         let trail: f64 = val("--trail").map(|s| s.parse()).transpose()?.unwrap_or(0.0);
         let angle: f64 = val("--angle").map(|s| s.parse()).transpose()?.unwrap_or(0.0);
         let zoom: u32 = val("--zoom").map(|s| s.parse()).transpose()?.unwrap_or(4);
-        let (code, w, h) = scene::showcase(&video, PathBuf::from(&path), kernel, trail, angle)?;
+        let (code, w, h) = scene::showcase(&video, PathBuf::from(&path), instrument, trail, angle)?;
         let v: Vec<u32> = val("--crop").map(|c| c.split(',').map(|s| s.parse().unwrap()).collect()).unwrap_or(vec![0, 0, w, h]);
         crop_png(&PathBuf::from(&path), v[0], v[1], v[2], v[3], zoom)?;
         code
+    } else if let Some(path) = val("--spikelab") {
+        let energy: f64 = val("--energy").map(|s| s.parse()).transpose()?.unwrap_or(1e4);
+        let teff: f32 = val("--teff").map(|s| s.parse()).transpose()?.unwrap_or(9900.0);
+        scene::spikelab(&video, PathBuf::from(&path), instrument, energy, teff)?
     } else if let Some(path) = val("--screenshot") {
         let frames: u32 = val("--frames").map(|s| s.parse()).transpose()?.unwrap_or(8);
         let (w, h) = parse_res(val("--res").as_deref().unwrap_or("1920x1080"))?;
         let spin: f64 = val("--spin").map(|s| s.parse()).transpose()?.unwrap_or(0.004);
-        let code = scene::screenshot(&video, PathBuf::from(&path), frames, has("--motion-blur"), has("--ui"), w, h, val("--m-white").map(|s| s.parse()).transpose()?, spin, kernel)?;
+        let code = scene::screenshot(&video, PathBuf::from(&path), frames, has("--motion-blur"), has("--ui"), w, h, val("--m-white").map(|s| s.parse()).transpose()?, spin, instrument)?;
         if let Some(crop) = val("--crop") {
             let v: Vec<u32> = crop.split(',').map(|s| s.parse().unwrap()).collect();
             let zoom: u32 = val("--zoom").map(|s| s.parse()).transpose()?.unwrap_or(4);
@@ -175,19 +193,23 @@ fn main() -> Result<()> {
         let sizes: Vec<f64> = val("--sizes").unwrap_or("1,5,20".into()).split(',').map(|s| s.parse().unwrap()).collect();
         let formats: Vec<u32> = val("--formats").unwrap_or("32,16".into()).split(',').map(|s| s.parse().unwrap()).collect();
         let frames: u32 = val("--frames").map(|s| s.parse()).transpose()?.unwrap_or(60);
-        let kernels: Vec<Kernel> = val("--kernels").unwrap_or("compact,gaussian".into()).split(',').map(parse_kernel).collect::<Result<_>>()?;
-        bench::run(&video, w, h, &sizes, &formats, &kernels, frames, has("--validation"))?
+        bench::run(&video, w, h, &sizes, &formats, frames, has("--validation"))?
     } else {
         // `--hidden --frames N`: roda o laço interativo com a janela oculta por N quadros (teste).
         let mut pump = sdl.event_pump().map_err(|e| anyhow!("event pump: {e}"))?;
         let frames: Option<u64> = val("--frames").map(|s| s.parse()).transpose()?;
-        scene::interactive(&video, &mut pump, has("--hidden"), frames, kernel)?
+        scene::interactive(&video, &mut pump, has("--hidden"), frames, instrument)?
     };
     std::process::exit(code);
 }
 
 /// Recorta uma região do PNG e amplia por vizinho mais próximo (para inspecionar pixels).
 fn crop_png(path: &std::path::Path, x: u32, y: u32, w: u32, h: u32, zoom: u32) -> Result<()> {
+    crop_png_as(path, x, y, w, h, zoom, "crop")
+}
+
+/// `crop_png` gravando em `{nome}_{suffix}.png`.
+fn crop_png_as(path: &std::path::Path, x: u32, y: u32, w: u32, h: u32, zoom: u32, suffix: &str) -> Result<()> {
     let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?)).read_info()?;
     let mut buf = vec![0u8; reader.output_buffer_size().context("png grande demais")?];
     let info = reader.next_frame(&mut buf)?;
@@ -201,7 +223,7 @@ fn crop_png(path: &std::path::Path, x: u32, y: u32, w: u32, h: u32, zoom: u32) -
             out[d..d + 3].copy_from_slice(&buf[s..s + 3]);
         }
     }
-    let dst = path.with_file_name(format!("{}_crop.png", path.file_stem().unwrap().to_string_lossy()));
+    let dst = path.with_file_name(format!("{}_{suffix}.png", path.file_stem().unwrap().to_string_lossy()));
     let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&dst)?), w * zoom, h * zoom);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
@@ -242,8 +264,6 @@ mod selftest {
     const H: u32 = 512;
     const SUM_TOL: f64 = 0.02;
     const CEN_TOL: f64 = 0.05;
-    /// Estrela isolada: nenhum pixel pode passar de S·(1 + PEAK_TOL).
-    const PEAK_TOL: f64 = 1e-3;
     /// Cores da LUT: solar, muito vermelha, muito azul.
     const TEFFS: [f32; 3] = [5772.0, 2000.0, 40000.0];
 
@@ -251,10 +271,6 @@ mod selftest {
         sum: [f64; 3],
         cx: [f64; 3],
         cy: [f64; 3],
-        /// Maior valor de qualquer canal em qualquer pixel.
-        max: f64,
-        /// Pixels com algum canal acima do limiar pedido.
-        npix: u32,
     }
 
     impl Probe {
@@ -272,10 +288,8 @@ mod selftest {
         }
     }
 
-    fn probe(img: &HdrImage, thr: f32) -> Probe {
+    fn probe(img: &HdrImage) -> Probe {
         let (mut s, mut sx, mut sy) = ([0f64; 3], [0f64; 3], [0f64; 3]);
-        let mut max = 0f32;
-        let mut npix = 0u32;
         let w = img.width as usize;
         for (i, p) in img.data.chunks_exact(4).enumerate() {
             if p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0 {
@@ -288,24 +302,19 @@ mod selftest {
                 sx[c] += v * x;
                 sy[c] += v * y;
             }
-            let m = p[0].max(p[1]).max(p[2]);
-            max = max.max(m);
-            npix += (m > thr) as u32;
         }
-        Probe { sum: s, cx: std::array::from_fn(|c| sx[c] / s[c]), cy: std::array::from_fn(|c| sy[c] / s[c]), max: max as f64, npix }
+        Probe { sum: s, cx: std::array::from_fn(|c| sx[c] / s[c]), cy: std::array::from_fn(|c| sy[c] / s[c]) }
     }
 
-    /// Resultado de um caso: erro relativo de soma (pior canal), erro de centróide (pior canal, px),
-    /// maior pixel / S, comprimento do rastro (px) e nº de pixels acima de 1% de S.
+    /// Resultado de um caso: erro relativo de soma (pior canal), erro de centróide (pior canal, px)
+    /// e comprimento do rastro (px).
     #[derive(Clone, Copy, Default)]
     struct Meas {
-        /// Soma medida por canal (monotonia da compressão).
+        /// Soma medida por canal (monotonia em E).
         sum: [f64; 3],
         sum_err: f64,
         cen_err: f64,
-        peak: f64,
         trail: f64,
-        npix: u32,
     }
 
     #[derive(Default, Clone)]
@@ -315,29 +324,24 @@ mod selftest {
         max_sum: f64,
         mean_sum: f64,
         max_cen: f64,
-        max_peak: f64,
-        /// Linha de estrela isolada (sem disco): confere pico ≤ S·(1 + PEAK_TOL).
-        check_peak: bool,
         worst: String,
         /// Casos em que o draw foi submetido a: pontos, pontos-com-rastro, quads.
         routes: [u32; 3],
     }
 
     impl Row {
-        fn new(label: String, check_peak: bool) -> Row {
-            Row { label, check_peak, ..Default::default() }
+        fn new(label: String) -> Row {
+            Row { label, ..Default::default() }
         }
         fn add(&mut self, m: &Meas, desc: impl FnOnce() -> String) {
             self.n += 1;
             self.mean_sum += m.sum_err.abs();
-            let bad = !m.sum_err.is_finite() || !m.cen_err.is_finite() || !m.peak.is_finite();
-            let peak_bad = self.check_peak && m.peak > 1.0 + PEAK_TOL && m.peak > self.max_peak;
-            if bad || m.sum_err.abs() > self.max_sum || (m.cen_err > self.max_cen && m.cen_err > CEN_TOL) || peak_bad {
-                self.worst = format!("{} soma {:+.2}% centro {:.3}px pico {:.4}·S", desc(), m.sum_err * 100.0, m.cen_err, m.peak);
+            let bad = !m.sum_err.is_finite() || !m.cen_err.is_finite();
+            if bad || m.sum_err.abs() > self.max_sum || (m.cen_err > self.max_cen && m.cen_err > CEN_TOL) {
+                self.worst = format!("{} soma {:+.2}% centro {:.3}px", desc(), m.sum_err * 100.0, m.cen_err);
             }
             self.max_sum = if bad { f64::INFINITY } else { self.max_sum.max(m.sum_err.abs()) };
             self.max_cen = if bad { f64::INFINITY } else { self.max_cen.max(m.cen_err) };
-            self.max_peak = if bad { f64::INFINITY } else { self.max_peak.max(m.peak) };
         }
         fn route(&mut self, r: [u32; 3]) {
             for i in 0..3 {
@@ -345,7 +349,7 @@ mod selftest {
             }
         }
         fn ok(&self) -> bool {
-            self.max_sum <= SUM_TOL && self.max_cen <= CEN_TOL && (!self.check_peak || self.max_peak <= 1.0 + PEAK_TOL)
+            self.max_sum <= SUM_TOL && self.max_cen <= CEN_TOL
         }
     }
 
@@ -409,7 +413,6 @@ mod selftest {
         let d2 = rel_now.as_dvec3().length_squared();
         let e = star.lum_v() as f64 * exposure / (4.0 * std::f64::consts::PI * d2);
         let expect: [f64; 3] = std::array::from_fn(|i| e * lut_color(&c.lut, star.packed)[i]);
-        let (cf_lo, cf_hi) = compress_band(&c.fp, expect[0].max(expect[1]).max(expect[2]));
         let (nx, ny) = project(&Mat3::IDENTITY, rel_now, c.focal);
         let (ox, oy) = if k.motion_blur { project(&k.view_open, rel_open, c.focal) } else { (nx, ny) };
         let (ex, ey) = (0.5 * (nx + ox), 0.5 * (ny + oy));
@@ -438,16 +441,15 @@ mod selftest {
         c.last_routes = [st.point_draws, st.trail_point_draws, st.quad_draws + st.bright_draws];
         c.r.free_stars(range);
         let img = c.r.take_hdr_readback().context("sem readback HDR")?;
-        let s = fp.saturation_level as f64;
-        let p = probe(&img, (0.01 * s) as f32);
+        let p = probe(&img);
         // Cada canal é conferido separadamente (energia e centróide).
         let emax = expect[0].max(expect[1]).max(expect[2]);
-        let mut m = Meas { peak: p.max / s, trail, npix: p.npix, sum: p.sum, ..Default::default() };
+        let mut m = Meas { trail, sum: p.sum, ..Default::default() };
         for i in 0..3 {
             if expect[i] <= 0.0 {
                 continue;
             }
-            let se = band_err(p.sum[i] / expect[i], cf_lo, cf_hi);
+            let se = p.sum[i] / expect[i] - 1.0;
             if se.abs() > m.sum_err.abs() || se.is_nan() {
                 m.sum_err = se;
             }
@@ -469,13 +471,6 @@ mod selftest {
         let axis = at.cross(screen).normalize();
         let angle = len_px / focal * at.z.abs().powi(2); // px/rad ≈ F / cos²θ
         Mat3::from_axis_angle(axis.as_vec3(), angle as f32)
-    }
-
-    fn kernel_name(k: Kernel) -> &'static str {
-        match k {
-            Kernel::Compact => "C",
-            Kernel::Gaussian => "G",
-        }
     }
 
     /// Cor da LUT para uma NearStar (o shader usa log2(teff/1000)/6).
@@ -506,12 +501,10 @@ mod selftest {
         c.r.request_hdr_readback();
         c.r.render(&fp, &[], &[star], off_open, None)?;
         let img = c.r.take_hdr_readback().context("sem readback HDR")?;
-        let s = fp.saturation_level as f64;
-        let p = probe(&img, (0.01 * s) as f32);
-        let mut m = Meas { peak: p.max / s, trail: trail_px, npix: p.npix, sum: p.sum, ..Default::default() };
-        let (cf_lo, cf_hi) = compress_band(&c.fp, e * col[0].max(col[1]).max(col[2]));
+        let p = probe(&img);
+        let mut m = Meas { trail: trail_px, sum: p.sum, ..Default::default() };
         for i in 0..3 {
-            let x = band_err(p.sum[i] / (e * col[i]), cf_lo, cf_hi);
+            let x = p.sum[i] / (e * col[i]) - 1.0;
             if x.abs() > m.sum_err.abs() || x.is_nan() {
                 m.sum_err = x;
             }
@@ -522,28 +515,26 @@ mod selftest {
         Ok(m)
     }
 
-    /// Todos os grupos de casos para o kernel de `c.fp.kernel`.
-    fn run_kernel(c: &mut Ctx, base: ChunkCase) -> Result<()> {
+    /// Casos de estrelas isoladas (chunks e near), com o instrumento de `c.fp` e o campo.
+    fn run_cases(c: &mut Ctx, base: ChunkCase) -> Result<()> {
         let focal = c.focal;
-        let kn = kernel_name(c.fp.kernel);
-        let thr = c.r.bright_energy_threshold(&c.fp) as f64 * lut_max(&c.lut) as f64 / 0.98;
+        // E0 (energia do canal mais forte acima da qual a estrela vai para o passe brilhante).
+        let thr = c.r.bright_energy_threshold() as f64 * lut_max(&c.lut) as f64 / 0.98;
 
-        // 1/2. Sem rastro: rota automática (pontos; quads acima do limiar) e tudo forçado em quads.
-        //      Cada energia em 9 posições sub-pixel × 3 cores (solar, muito vermelha, muito azul).
-        let energies = [
-            1.05e-4, 2e-4, 4.9e-4, 5.1e-4, 7e-4, 1e-3, 1.3e-3, 1.6e-3, 2e-3, 3e-3, 1e-2, 0.1, 0.9, 1.0, 1.1, 1.5, 2.0, 2.7, 2.9, 3.3, 4.0, 5.0, 6.0,
-            7.5, 9.0, 12.0, 16.0, 25.0, 60.0, 250.0, 700.0, 800.0, 1000.0, 3000.0, 10000.0,
-        ];
+        // 1/2. Sem rastro: rota automática (pontos; passe brilhante acima de E0) e tudo forçado em
+        //      quads. Cada energia em 9 posições sub-pixel × 3 cores (solar, muito vermelha, muito
+        //      azul). Entre E0 e 4·E0 a PSF se mistura com o núcleo fraco (psf_beta).
+        let energies = [1.05e-4, 2e-4, 1e-3, 1e-2, 0.1, 0.9, 1.0, 1.1, 1.5, 2.0, 2.9, 3.3, 4.0, 5.0, 9.0, 25.0, 250.0, 1000.0, 3000.0, 10000.0];
         for (force, name) in [(false, "sem rastro, rota auto"), (true, "sem rastro, quads")] {
             for &emax in &energies {
-                let route = if force {
+                let route = if emax > thr {
+                    "brilhante"
+                } else if force {
                     "quad"
-                } else if emax > thr {
-                    "quad*"
                 } else {
                     "ponto"
                 };
-                let mut row = Row::new(format!("{kn} {name:<21} E={emax:<8.3e} [{route}]"), true);
+                let mut row = Row::new(format!("{name:<21} E={emax:<8.3e} [{route}]"));
                 for (i, &(sx, sy)) in SUBPIX.iter().enumerate() {
                     for &teff in &TEFFS {
                         let k = ChunkCase { px: 250.0 + 3.0 * i as f64 + sx, py: 262.0 - 2.0 * i as f64 + sy, emax, teff, force_quads: force, ..base };
@@ -556,30 +547,11 @@ mod selftest {
             }
         }
 
-        // 2b. Outro nível de saturação (S = 0.25): as mesmas fórmulas com E/S.
-        {
-            let saved = c.fp;
-            c.fp.saturation_level = 0.25;
-            let mut row = Row::new(format!("{kn} sem rastro, S = 0.25, E/S = 0.5 … 4000"), true);
-            for &es in &[0.5, 1.2, 2.25, 6.0, 20.0, 300.0, 4000.0] {
-                for &(sx, sy) in &SUBPIX[..5] {
-                    for &teff in &TEFFS {
-                        let k = ChunkCase { px: 255.0 + sx, py: 257.0 + sy, emax: es * 0.25, teff, ..base };
-                        let m = chunk_case(c, &k)?;
-                        row.route(c.last_routes);
-                        row.add(&m, || format!("E/S={es} sub=({sx},{sy}) T={teff}:"));
-                    }
-                }
-            }
-            c.rows.push(row);
-            c.fp = saved;
-        }
-
         // 3. Rastros por rotação da câmera (view_open ≠ view_now).
-        let trail_energies = [1.2e-4, 4e-4, 6e-4, 9e-4, 1.5e-3, 2.1e-3, 3e-3, 0.03, 0.9, 1.6, 2.5, 4.0, 6.0, 12.0, 25.0, 40.0, 150.0, 2000.0, 10000.0];
+        let trail_energies = [1.2e-4, 9e-4, 3e-3, 0.03, 0.9, 1.6, 2.5, 4.0, 12.0, 40.0, 150.0, 2000.0, 10000.0];
         for (tpm, route) in [(24.0f32, "pontos"), (0.0, "quads")] {
             for &len in &[0.15, 0.3, 0.45, 0.6, 0.8, 1.0, 1.4, 2.5, 7.3, 11.0, 25.0, 80.0] {
-                let mut row = Row::new(format!("{kn} rastro (rotação) L≈{len:<5} px [{route}]"), true);
+                let mut row = Row::new(format!("rastro (rotação) L≈{len:<5} px [{route}]"));
                 for &ang_deg in &[0.0f64, 17.0, 44.0, 45.0, 90.0, 133.0] {
                     for (ei, &emax) in trail_energies.iter().enumerate() {
                         for (si, &(sx, sy)) in SUBPIX[..4].iter().enumerate() {
@@ -601,7 +573,7 @@ mod selftest {
         // 4. Rastros por translação (offset_open ≠ offset_now), fora do centro da tela.
         for (tpm, route) in [(24.0f32, "pontos"), (0.0, "quads")] {
             for &len in &[0.3, 0.9, 4.0, 31.0] {
-                let mut row = Row::new(format!("{kn} rastro (translação) L≈{len:<5} px [{route}]"), true);
+                let mut row = Row::new(format!("rastro (translação) L≈{len:<5} px [{route}]"));
                 for &ang_deg in &[0.0f64, 28.0, 90.0, 200.0] {
                     for (ei, &emax) in [1.2e-4, 7e-4, 2.5e-3, 0.5, 3.0, 20.0, 300.0].iter().enumerate() {
                         for &(sx, sy) in &SUBPIX[..3] {
@@ -630,10 +602,10 @@ mod selftest {
         }
 
         // 4b. Sem prefixo brilhante (bright_count = 0): nada vai para os quads, então quem desenha
-        //     é o pipeline de pontos — inclusive estrelas grandes (ponto de até 2047 px), o que
+        //     é o pipeline de pontos — inclusive as brilhantes (só o núcleo 2×2, sem PSF), o que
         //     cobre o caso de um bright_count subestimado pelo app.
         for (mb, name) in [(false, "só pontos (bright_count=0), sem rastro"), (true, "só pontos-rastro (bright_count=0), L≈3")] {
-            let mut row = Row::new(format!("{kn} {name}"), true);
+            let mut row = Row::new(name.to_string());
             for &emax in &[1.2e-4, 1.5e-3, 0.5, 30.0, 100.0, 1000.0, 10000.0] {
                 for &(sx, sy) in &SUBPIX[..4] {
                     let (px, py) = (256.0 + sx, 256.0 + sy);
@@ -650,13 +622,13 @@ mod selftest {
             c.rows.push(row);
         }
 
-        // 5. Estrelas near. Primeiro só a parte PSF (disco sub-pixel): é o kernel do modo ativo.
+        // 5. Estrelas near. Primeiro só a parte PSF (disco sub-pixel): núcleo fraco + PSF do instrumento.
         let mut tun = c.r.tuning();
         tun.force_quads = false;
         tun.trail_point_max_px = 12.0;
         c.r.set_tuning(tun);
         {
-            let mut row = Row::new(format!("{kn} near: só PSF (r=0.2 px), E = 0.02 … 1e4"), true);
+            let mut row = Row::new("near: só PSF (r=0.2 px), E = 0.02 … 1e4".into());
             for &etot in &[0.02, 0.9, 3.0, 6.0, 16.0, 500.0, 1e4] {
                 for &(sx, sy) in &SUBPIX {
                     for &teff in &[5772.0f32, 3000.0, 30000.0] {
@@ -666,7 +638,7 @@ mod selftest {
                 }
             }
             c.rows.push(row);
-            let mut row = Row::new(format!("{kn} near: só PSF com rastro (translação)"), true);
+            let mut row = Row::new("near: só PSF com rastro (translação)".into());
             for &len in &[0.8, 5.0, 40.0] {
                 for &etot in &[0.05, 2.0, 30.0, 800.0] {
                     for &(sx, sy) in &SUBPIX[..4] {
@@ -679,7 +651,7 @@ mod selftest {
         }
         // Disco + PSF.
         for &r_px in &[0.55, 0.8, 1.0, 1.2, 1.45, 1.6, 2.5, 6.0, 20.0, 70.0, 200.0] {
-            let mut row = Row::new(format!("{kn} near: disco r={r_px:<5} px"), false);
+            let mut row = Row::new(format!("near: disco r={r_px:<5} px"));
             for &etot in &[0.02, 3.0, 500.0, 1e5, 1e9] {
                 // Com disco pequeno a PSF leva parte da energia: limita para caber no alvo.
                 if etot > 1e3 && r_px < 1.5 {
@@ -695,7 +667,7 @@ mod selftest {
             c.rows.push(row);
         }
         {
-            let mut row = Row::new(format!("{kn} near: disco + PSF com rastro (translação)"), false);
+            let mut row = Row::new("near: disco + PSF com rastro (translação)".into());
             for &len in &[0.8, 5.0, 40.0] {
                 for &r_px in &[1.1, 8.0] {
                     for &etot in &[0.05, 30.0] {
@@ -714,28 +686,6 @@ mod selftest {
         let field_row = field_test(c)?;
         c.rows.push(field_row);
         Ok(())
-    }
-
-    /// Faixa [lo, hi] da razão energia desenhada / física (por canal) com a compressão
-    /// (FrameParams::compression), pelo canal mais forte E e joelho K: núcleo C1 = K(1 + ln(E/K)),
-    /// efeitos C2 = K(1 + ln(E/K)/2)² (fx.glsl). Compacto (tudo é núcleo): exatamente C1/E.
-    /// Telescópio (a PSF inteira é escalada por C2): exatamente C2/E. Olho: a soma é
-    /// C1(E(1 − φ)) + φ·C2(E), φ = fração dos efeitos, que fica entre C1(E) (C1 côncava, C2 ≥ C1)
-    /// e E. Modo fiel: exatamente 1.
-    fn compress_band(fp: &FrameParams, emax: f64) -> (f64, f64) {
-        let k = fp.compression_knee as f64 * fp.saturation_level as f64;
-        if fp.compression == Compression::Compressed && emax > k {
-            let l = (emax / k).ln();
-            let c1 = k * (1.0 + l) / emax;
-            let c2 = k * (1.0 + 0.5 * l).powi(2) / emax;
-            match fp.instrument {
-                Instrument::Compact => (c1, c1),
-                Instrument::Telescope => (c2, c2),
-                Instrument::Eye => (c1, 1.0),
-            }
-        } else {
-            (1.0, 1.0)
-        }
     }
 
     /// Ângulo (graus, mod 90, anti-horário na tela com y para cima) dos picos de difração de uma
@@ -776,26 +726,71 @@ mod selftest {
 
     /// Telescópio: normalização da PSF (CPU) e ângulo dos picos (45° = "X", 20°, 0° = "+") medido na
     /// imagem, dentro da textura (ρ < R_t) e na linha analítica de fora.
+    /// Medidor de luminância (LumMeter): o histograma da GPU contra o mesmo histograma calculado na
+    /// CPU sobre a leitura do alvo HDR do mesmo quadro (estrela brilhante com PSF: Y de ~1e-9 a 1e4).
+    /// Erro = Σ|Δbin|/Σbin (arredondamentos de exp/log2 podem mudar um peso ou um bin na borda).
+    fn run_meter(c: &mut Ctx, base: ChunkCase) -> Result<()> {
+        let mut row = Row::new("medidor de luminância (histograma GPU = CPU)".into());
+        for inst in [Instrument::Telescope, Instrument::Eye] {
+            let saved = c.fp;
+            c.fp = FrameParams { instrument: inst, meter: true, ..saved };
+            let k = ChunkCase { px: 200.3, py: 300.7, emax: 3e4, ..base };
+            let (_, img) = chunk_case_img(c, &k)?;
+            let f = c.r.stats().frame;
+            let mut got = None;
+            for _ in 0..8 {
+                if let Some(m) = c.r.stats().meter.filter(|m| m.frame == f) {
+                    got = Some(m);
+                    break;
+                }
+                c.r.render(&c.fp, &[], &[], Vec3::ZERO, None)?;
+            }
+            c.fp = saved;
+            let m = got.context("o medidor não devolveu o quadro medido")?;
+            let (w, h) = (img.width as i32, img.height as i32);
+            let half_diag = 0.5 * ((w * w + h * h) as f32).sqrt();
+            let mut cpu = [0u64; 64];
+            for y in (2..h).step_by(4) {
+                for x in (2..w).step_by(4) {
+                    let i = ((y * w + x) * 4) as usize;
+                    let lum = 0.2126 * img.data[i] + 0.7152 * img.data[i + 1] + 0.0722 * img.data[i + 2];
+                    let l = if lum > 0.0 { lum.log2().min(m.log2_max + 1.0) } else { m.log2_min - 1.0 };
+                    let b = (((l - m.log2_min) * (64.0 / (m.log2_max - m.log2_min))).floor() as i32).clamp(0, 63) as usize;
+                    let (qx, qy) = ((x as f32 + 0.5 - 0.5 * w as f32) / half_diag, (y as f32 + 0.5 - 0.5 * h as f32) / half_diag);
+                    cpu[b] += (16.0 * (1.0 + 3.0 * (-(qx * qx + qy * qy) * 8.0).exp()) + 0.5) as u64;
+                }
+            }
+            let diff: u64 = cpu.iter().zip(&m.bins).map(|(&a, &b)| a.abs_diff(b as u64)).sum();
+            let total: u64 = cpu.iter().sum();
+            let err = diff as f64 / total.max(1) as f64;
+            let occupied = cpu.iter().filter(|&&x| x > 0).count();
+            println!("  medidor ({}): {occupied} bins ocupados, Σ = {total}, Σ|Δ| = {diff} ({:.2e})", instrument_name(inst), err);
+            row.add(&Meas { sum_err: err, ..Default::default() }, || format!("{}:", instrument_name(inst)));
+        }
+        c.rows.push(row);
+        Ok(())
+    }
+
     fn run_psf_checks(c: &mut Ctx, base: ChunkCase) -> Result<()> {
         let saved_fp = c.fp;
         let saved_t = c.r.tuning();
         let (norm, ld, rt) = c.r.psf_info();
         println!("PSF do telescópio: λ/D = {ld:.3} px, R_t = {rt:.0} px, normalização RGB = {norm:.4?}");
-        let mut row = Row::new("telescópio: normalização da PSF (∫ = 1 por canal)".into(), false);
+        let mut row = Row::new("telescópio: normalização da PSF (∫ = 1 por canal)".into());
         for &n in &norm {
             row.add(&Meas { sum_err: n as f64 - 1.0, ..Default::default() }, || "normalização:".into());
         }
         c.rows.push(row);
         // Erro de ângulo vai no campo de centróide (graus em vez de px), tolerância 1.5°.
-        let mut row = Row::new("telescópio: ângulo dos picos (centro = erro°/30)".into(), false);
+        let mut row = Row::new("telescópio: ângulo dos picos (centro = erro°/30)".into());
         let mut t = saved_t;
         t.fx_max_px = 250.0;
         t.force_quads = false;
-        c.fp = FrameParams { instrument: Instrument::Telescope, compression: Compression::Faithful, ..saved_fp };
+        c.fp = FrameParams { instrument: Instrument::Telescope, ..saved_fp };
         for &ang in &[45.0f32, 20.0, 0.0] {
             t.psf_spike_angle_deg = ang;
             c.r.set_tuning(t);
-            let k = ChunkCase { px: 256.3, py: 255.6, emax: 1e5 * saved_fp.saturation_level as f64, teff: 5772.0, ..base };
+            let k = ChunkCase { px: 256.3, py: 255.6, emax: 1e5, teff: 5772.0, ..base };
             let (_, img) = chunk_case_img(c, &k)?;
             for (r0, r1) in [(12.0, 60.0), (rt as f64 + 6.0, 240.0)] {
                 let got = spike_angle(&img, k.px, k.py, r0, r1);
@@ -811,29 +806,10 @@ mod selftest {
         Ok(())
     }
 
-    /// Erro relativo de uma razão medida/física `r` fora da faixa [lo, hi] (0 dentro).
-    fn band_err(r: f64, lo: f64, hi: f64) -> f64 {
-        if r < lo || r.is_nan() {
-            r / lo - 1.0
-        } else if r > hi {
-            r / hi - 1.0
-        } else {
-            0.0
-        }
-    }
-
-    fn instrument_name(i: Instrument) -> &'static str {
-        match i {
-            Instrument::Compact => "compacto",
-            Instrument::Telescope => "telescópio",
-            Instrument::Eye => "olho",
-        }
-    }
-
-    /// PSF do instrumento (passe brilhante) × compressão: energia por canal e centróide.
+    /// PSF do instrumento (passe brilhante), nos dois instrumentos: energia por canal, centróide,
+    /// monotonia em E e determinismo.
     fn run_fx(c: &mut Ctx, base: ChunkCase) -> Result<()> {
         let focal = c.focal;
-        let kn = kernel_name(c.fp.kernel);
         let saved_fp = c.fp;
         let saved_t = c.r.tuning();
         // Raios e halos cabem no alvo de 512 px a partir do centro.
@@ -842,145 +818,76 @@ mod selftest {
         t.force_quads = false;
         c.r.set_tuning(t);
         for inst in [Instrument::Telescope, Instrument::Eye] {
-            for comp in [Compression::Faithful, Compression::Compressed] {
-                c.fp = FrameParams { instrument: inst, compression: comp, compression_knee: 64.0, ..saved_fp };
-                let tag = format!("{kn} {} {}", instrument_name(inst), if comp == Compression::Compressed { "comprimida" } else { "fiel" });
-                let mut row = Row::new(format!("{tag}: sem rastro, E = 0.5 … 3e4"), false);
-                // Monotonia em E (soma por canal nunca diminui) e determinismo (2º quadro igual):
-                // violação (queda ou diferença > 1e-4) registra ±(1 + |x|), que sempre reprova.
-                let mut mono = Row::new(format!("{tag}: monotonia em E e determinismo"), false);
-                let mut prev: Vec<[f64; 3]> = vec![[0.0; 3]; 4 * TEFFS.len()];
-                for &emax in &[0.5, 1.5, 4.0, 30.0, 64.0, 100.0, 300.0, 3000.0, 3e4, 1e6] {
-                    if emax > 3e4 && comp == Compression::Faithful {
-                        continue;
+            c.fp = FrameParams { instrument: inst, ..saved_fp };
+            let tag = instrument_name(inst);
+            let mut row = Row::new(format!("{tag}: sem rastro, E = 0.5 … 3e4"));
+            // Monotonia em E (soma por canal nunca diminui) e determinismo (2º quadro igual):
+            // violação (queda ou diferença > 1e-4) registra ±(1 + |x|), que sempre reprova.
+            let mut mono = Row::new(format!("{tag}: monotonia em E e determinismo"));
+            let mut prev: Vec<[f64; 3]> = vec![[0.0; 3]; 4 * TEFFS.len()];
+            for &emax in &[0.5, 1.5, 4.0, 30.0, 64.0, 100.0, 300.0, 3000.0, 3e4] {
+                for (si, &(sx, sy)) in SUBPIX[..4].iter().enumerate() {
+                    for (ti, &teff) in TEFFS.iter().enumerate() {
+                        let k = ChunkCase { px: 256.0 + sx, py: 256.0 + sy, emax, teff, ..base };
+                        let m = chunk_case(c, &k)?;
+                        row.route(c.last_routes);
+                        row.add(&m, || format!("E={emax:e} sub=({sx},{sy}) T={teff}:"));
+                        let m2 = chunk_case(c, &k)?;
+                        let p = &mut prev[si * TEFFS.len() + ti];
+                        let mut worst = 0.0f64;
+                        for i in 0..3 {
+                            let drop = (m.sum[i] - p[i]) / p[i].max(1e-30);
+                            let diff = (m2.sum[i] - m.sum[i]) / m.sum[i].max(1e-30);
+                            // Queda além do ruído de soma em f32 conta como violação.
+                            if drop < -1e-4 && drop.abs() > worst.abs() {
+                                worst = drop;
+                            }
+                            if diff.abs() > 1e-4 && diff.abs() > worst.abs() {
+                                worst = diff;
+                            }
+                        }
+                        *p = m.sum;
+                        let v = if worst != 0.0 { worst.signum() * (1.0 + worst.abs()) } else { 0.0 };
+                        mono.add(&Meas { sum_err: v, ..Default::default() }, || format!("E={emax:e} sub=({sx},{sy}) T={teff}:"));
                     }
-                    for (si, &(sx, sy)) in SUBPIX[..4].iter().enumerate() {
-                        for (ti, &teff) in TEFFS.iter().enumerate() {
-                            let k = ChunkCase { px: 256.0 + sx, py: 256.0 + sy, emax, teff, ..base };
+                }
+            }
+            c.rows.push(row);
+            c.rows.push(mono);
+            let mut row = Row::new(format!("{tag}: rastro (rotação) L = 3 … 80 px"));
+            for &len in &[3.0, 25.0, 80.0] {
+                for &ang_deg in &[0.0f64, 30.0, 90.0, 135.0] {
+                    for (ei, &emax) in [30.0, 3000.0].iter().enumerate() {
+                        for (si, &(sx, sy)) in SUBPIX[..2].iter().enumerate() {
+                            let (px, py) = (256.0 + sx, 256.0 + sy);
+                            let view_open = rot_for_trail(ang_deg.to_radians(), len, dir_for_pixel(px, py, focal), focal);
+                            let teff = TEFFS[(ei + si) % 3];
+                            let k = ChunkCase { px, py, emax, teff, view_open, motion_blur: true, trail_point_max: 24.0, ..base };
                             let m = chunk_case(c, &k)?;
                             row.route(c.last_routes);
-                            if emax <= 3e4 {
-                                row.add(&m, || format!("E={emax:e} sub=({sx},{sy}) T={teff}:"));
-                            }
-                            let m2 = chunk_case(c, &k)?;
-                            let p = &mut prev[si * TEFFS.len() + ti];
-                            let mut worst = 0.0f64;
-                            for i in 0..3 {
-                                let drop = (m.sum[i] - p[i]) / p[i].max(1e-30);
-                                let diff = (m2.sum[i] - m.sum[i]) / m.sum[i].max(1e-30);
-                                // Queda além do ruído de soma em f32 conta como violação.
-                                if drop < -1e-4 && drop.abs() > worst.abs() {
-                                    worst = drop;
-                                }
-                                if diff.abs() > 1e-4 && diff.abs() > worst.abs() {
-                                    worst = diff;
-                                }
-                            }
-                            *p = m.sum;
-                            let v = if worst != 0.0 { worst.signum() * (1.0 + worst.abs()) } else { 0.0 };
-                            mono.add(&Meas { sum_err: v, ..Default::default() }, || format!("E={emax:e} sub=({sx},{sy}) T={teff}:"));
+                            row.add(&m, || format!("E={emax:e} T={teff} ang={ang_deg}° L={:.2} sub=({sx},{sy}):", m.trail));
                         }
                     }
                 }
-                c.rows.push(row);
-                c.rows.push(mono);
-                let mut row = Row::new(format!("{tag}: rastro (rotação) L = 3 … 80 px"), false);
-                for &len in &[3.0, 25.0, 80.0] {
-                    for &ang_deg in &[0.0f64, 30.0, 90.0, 135.0] {
-                        for (ei, &emax) in [30.0, 3000.0].iter().enumerate() {
-                            for (si, &(sx, sy)) in SUBPIX[..2].iter().enumerate() {
-                                let (px, py) = (256.0 + sx, 256.0 + sy);
-                                let view_open = rot_for_trail(ang_deg.to_radians(), len, dir_for_pixel(px, py, focal), focal);
-                                let teff = TEFFS[(ei + si) % 3];
-                                let k = ChunkCase { px, py, emax, teff, view_open, motion_blur: true, trail_point_max: 24.0, ..base };
-                                let m = chunk_case(c, &k)?;
-                                row.route(c.last_routes);
-                                row.add(&m, || format!("E={emax:e} T={teff} ang={ang_deg}° L={:.2} sub=({sx},{sy}):", m.trail));
-                            }
-                        }
-                    }
-                }
-                c.rows.push(row);
-                let mut row = Row::new(format!("{tag}: near (r = 0.2 e 6 px)"), false);
-                for &(r_px, etot) in &[(0.2, 3.0), (0.2, 500.0), (0.2, 1e4), (6.0, 1e3), (6.0, 1e5)] {
-                    for &(sx, sy) in &SUBPIX[..3] {
-                        for &teff in &[5772.0f32, 3000.0, 30000.0] {
-                            let m = near_case(c, 256.0 + sx, 256.0 + sy, r_px, etot, teff, 0.0, false)?;
-                            row.add(&m, || format!("r={r_px} E={etot:e} sub=({sx},{sy}) T={teff}:"));
-                        }
-                    }
-                }
-                for &len in &[5.0, 40.0] {
-                    let m = near_case(c, 256.3, 255.8, 0.2, 2000.0, 5772.0, len, true)?;
-                    row.add(&m, || format!("r=0.2 E=2e3 L={len}:"));
-                }
-                c.rows.push(row);
             }
-        }
-        // Contador de estrelas comprimidas (RenderStats::compressed_stars, 2 quadros de atraso).
-        for (comp, emax, want) in [(Compression::Compressed, 3000.0, 1u32), (Compression::Compressed, 10.0, 0), (Compression::Faithful, 3000.0, 0)] {
-            c.fp = FrameParams { instrument: Instrument::Telescope, compression: comp, compression_knee: 64.0, ..saved_fp };
-            let k = ChunkCase { px: 200.5, py: 300.25, emax, ..base };
-            chunk_case(c, &k)?;
-            let fp = c.fp;
-            c.r.render(&fp, &[], &[], Vec3::ZERO, None)?;
-            c.r.render(&fp, &[], &[], Vec3::ZERO, None)?;
-            let got = c.r.stats().compressed_stars;
-            if got != want {
-                bail!("compressed_stars = {got}, esperado {want} ({comp:?}, E = {emax})");
+            c.rows.push(row);
+            let mut row = Row::new(format!("{tag}: near (r = 0.2 … 20 px)"));
+            for &(r_px, etot) in &[(0.2, 3.0), (0.2, 500.0), (0.2, 1e4), (1.0, 1e4), (2.0, 1e4), (6.0, 1e3), (6.0, 1e5), (20.0, 1e6)] {
+                for &(sx, sy) in &SUBPIX[..3] {
+                    for &teff in &[5772.0f32, 3000.0, 30000.0] {
+                        let m = near_case(c, 256.0 + sx, 256.0 + sy, r_px, etot, teff, 0.0, false)?;
+                        row.add(&m, || format!("r={r_px} E={etot:e} sub=({sx},{sy}) T={teff}:"));
+                    }
+                }
             }
+            for &len in &[5.0, 40.0] {
+                let m = near_case(c, 256.3, 255.8, 0.2, 2000.0, 5772.0, len, true)?;
+                row.add(&m, || format!("r=0.2 E=2e3 L={len}:"));
+            }
+            c.rows.push(row);
         }
-        println!("{kn}: RenderStats::compressed_stars ok (1 com E = 3000 > joelho 64, 0 abaixo do joelho e 0 com fiel)");
         c.fp = saved_fp;
         c.r.set_tuning(saved_t);
-        Ok(())
-    }
-
-    /// Nº de pixels acima de 1% de S do modelo ANTIGO (gaussiana com σ alargado pela saturação:
-    /// A = 2πσ² = max(E/S, A0), truncada em `cut`), calculado na grade de pixels.
-    fn old_model_npix(e: f64, s: f64, sigma0: f64, cut: f64, sub: (f64, f64)) -> u32 {
-        let a0 = std::f64::consts::TAU * (sigma0 * sigma0 + 1.0 / 12.0);
-        let a = (e / s).max(a0);
-        let c = (cut * a / e).min((-1f64).exp());
-        let r2 = -(a / std::f64::consts::PI) * c.ln();
-        let norm = e / (a * (1.0 - c) - std::f64::consts::PI * r2 * c);
-        let h = r2.sqrt().ceil() as i32 + 2;
-        let mut n = 0;
-        for j in -h..=h {
-            for i in -h..=h {
-                let (dx, dy) = (i as f64 + 0.5 - sub.0, j as f64 + 0.5 - sub.1);
-                let v = norm * ((-(dx * dx + dy * dy) * std::f64::consts::PI / a).exp() - c).max(0.0);
-                n += (v > 0.01 * s) as u32;
-            }
-        }
-        n
-    }
-
-    /// Compacidade: nº de pixels acima de 1% de S de uma estrela isolada (cor solar; E = energia do
-    /// canal mais forte), no centro de um pixel e no canto entre quatro, por modelo.
-    fn compactness(c: &mut Ctx, base: ChunkCase) -> Result<()> {
-        println!();
-        println!("compacidade: nº de pixels com algum canal acima de 1% de S (estrela isolada, cor solar; no centro de um pixel / no canto de 4 pixels)");
-        println!("{:>8} {:>16} {:>16} {:>22}", "E/S", "Compact", "Gaussian", "antigo (σ alargado)");
-        let saved = c.fp;
-        let t = c.r.tuning();
-        let subs = [(0.5, 0.5), (0.0, 0.0)];
-        for &e in &[1.0, 4.0, 16.0, 60.0, 1000.0] {
-            let mut cols = Vec::new();
-            for kernel in [Kernel::Compact, Kernel::Gaussian] {
-                c.fp.kernel = kernel;
-                let mut n = [0u32; 2];
-                for (i, sub) in subs.into_iter().enumerate() {
-                    let k = ChunkCase { px: 256.0 + sub.0, py: 256.0 + sub.1, emax: e * saved.saturation_level as f64, ..base };
-                    n[i] = chunk_case(c, &k)?.npix;
-                }
-                cols.push(format!("{} / {}", n[0], n[1]));
-            }
-            let s = saved.saturation_level as f64;
-            let old: Vec<u32> = subs.into_iter().map(|sub| old_model_npix(e * s, s, saved.psf_sigma_px as f64, t.kernel_cut as f64, sub)).collect();
-            println!("{:>8} {:>16} {:>16} {:>22}", e, cols[0], cols[1], format!("{} / {}", old[0], old[1]));
-        }
-        c.fp = saved;
         Ok(())
     }
 
@@ -999,11 +906,14 @@ mod selftest {
         // (sem cor): 1e-4/maior canal da LUT deixa passar todas as cores.
         fp.e_cut_v = 1e-4 / lut_max(&lut);
         fp.m_lim = m_lim_for(fp.exposure_scale, fp.e_cut_v);
-        // Os casos do kernel (pico ≤ S, centróide) são com o núcleo só; a PSF do instrumento tem casos próprios.
-        fp.instrument = Instrument::Compact;
+        // Instrumento padrão (telescópio) nos casos gerais; run_fx repete os do passe brilhante nos dois.
         let focal = 0.5 * H as f64 / (0.5 * fp.fov_y as f64).tan();
-        println!("alvo {W}x{H} RGBA32F, e_cut_v {:.0e}, sigma0 {}, S {}", fp.e_cut_v, fp.psf_sigma_px, fp.saturation_level);
+        println!("alvo {W}x{H} RGBA32F, e_cut_v {:.0e}, energias com branco = 1", fp.e_cut_v);
         let mut c = Ctx { r: &mut gfx.renderer, lut, fp, focal, rows: Vec::new(), last_routes: [0; 3] };
+        // A PSF cabe no alvo de 512 px (a energia truncada no alcance máximo volta ao centro).
+        let mut tun = c.r.tuning();
+        tun.fx_max_px = 190.0;
+        c.r.set_tuning(tun);
         let base = ChunkCase {
             px: 0.0,
             py: 0.0,
@@ -1018,33 +928,19 @@ mod selftest {
             trail_point_max: 12.0,
             bright_count: 1,
         };
-        for kernel in [Kernel::Compact, Kernel::Gaussian] {
-            c.fp.kernel = kernel;
-            let mut fpm = c.fp;
-            fpm.motion_blur = true;
-            println!(
-                "kernel {:?} [{}]: limiar de quad grande {:.1} (energia sem cor), com motion blur {:.1}",
-                kernel,
-                kernel_name(kernel),
-                c.r.bright_energy_threshold(&c.fp),
-                c.r.bright_energy_threshold(&fpm)
-            );
-            // SV_SELFTEST_FX_ONLY=1: só os casos da PSF do instrumento (iteração rápida).
-            if env_f64("SV_SELFTEST_FX_ONLY", 0.0) == 0.0 {
-                run_kernel(&mut c, base)?;
-            }
-            run_fx(&mut c, base)?;
+        println!("limiar do passe brilhante: {:.3} (energia sem cor)", c.r.bright_energy_threshold());
+        // SV_SELFTEST_FX_ONLY=1: só os casos da PSF do instrumento (iteração rápida).
+        if env_f64("SV_SELFTEST_FX_ONLY", 0.0) == 0.0 {
+            run_cases(&mut c, base)?;
         }
-        c.fp.kernel = Kernel::Compact;
+        run_fx(&mut c, base)?;
         run_psf_checks(&mut c, base)?;
+        run_meter(&mut c, base)?;
 
         // Tabela.
         println!();
-        println!(
-            "{:<58} {:>5} {:>10} {:>10} {:>11} {:>9} {:>14}  {}",
-            "caso (C = Compact, G = Gaussian)", "n", "|soma|máx", "|soma|méd", "centro máx", "pico/S", "draws P/PR/Q", ""
-        );
-        println!("{}", "-".repeat(132));
+        println!("{:<58} {:>5} {:>10} {:>10} {:>11} {:>14}  {}", "caso", "n", "|soma|máx", "|soma|méd", "centro máx", "draws P/PR/Q", "");
+        println!("{}", "-".repeat(122));
         let mut fail = 0;
         for r in &c.rows {
             let ok = r.ok();
@@ -1052,26 +948,24 @@ mod selftest {
                 fail += 1;
             }
             println!(
-                "{:<58} {:>5} {:>9.3}% {:>9.3}% {:>9.4}px {:>9} {:>14}  {}{}",
+                "{:<58} {:>5} {:>9.3}% {:>9.3}% {:>9.4}px {:>14}  {}{}",
                 r.label,
                 r.n,
                 r.max_sum * 100.0,
                 r.mean_sum / r.n.max(1) as f64 * 100.0,
                 r.max_cen,
-                if r.check_peak { format!("{:.4}", r.max_peak) } else { "-".to_string() },
                 if r.routes == [0; 3] { "-".to_string() } else { format!("{}/{}/{}", r.routes[0], r.routes[1], r.routes[2]) },
                 if ok { "ok" } else { "FALHOU: " },
                 if ok { "" } else { &r.worst }
             );
         }
-        println!("{}", "-".repeat(132));
+        println!("{}", "-".repeat(122));
         let total: u32 = c.rows.iter().map(|r| r.n).sum();
         println!(
-            "{total} casos; limites: soma ≤ {:.0}% por canal, centróide ≤ {CEN_TOL} px por canal, pico ≤ S·(1 + {PEAK_TOL}) nas estrelas isoladas; {fail} linha(s) fora do limite",
+            "{total} casos; limites: soma ≤ {:.0}% por canal, centróide ≤ {CEN_TOL} px por canal; {fail} linha(s) fora do limite",
             SUM_TOL * 100.0
         );
-        println!("(draws P/PR/Q = nº de casos em que o draw foi submetido a pontos / pontos-com-rastro / quads)");
-        compactness(&mut c, base)?;
+        println!("(draws P/PR/Q = nº de casos em que o draw foi submetido a pontos / pontos-com-rastro / quads + passe brilhante)");
         let mut v = report_validation(c.r);
 
         // 8. Redimensionamento, minimização e restauração do swapchain.
@@ -1108,35 +1002,35 @@ mod selftest {
         }
         drop(gfx);
 
-        // 9. Alvo RGBA16F (só benchmark): readback com conversão half -> f32, nos dois kernels.
+        // 9. Alvo RGBA16F (só benchmark): readback com conversão half -> f32 (núcleo fraco, transição
+        //    e PSF do telescópio).
         {
             let cfg = RendererConfig { vsync: false, star_capacity: 1 << 16, hdr_format: HdrFormat::Rgba16F, validation: true, ..Default::default() };
             let mut gfx = create_gfx(video, "sv-render selftest 16F", 256, 256, true, cfg)?;
             let r = &mut gfx.renderer;
             r.set_color_lut(&lut);
+            let mut tun = r.tuning();
+            tun.fx_max_px = 90.0;
+            r.set_tuning(tun);
             let focal = 0.5 * 256.0 / (0.5 * fp.fov_y as f64).tan();
             let mut worst = 0f64;
-            for kernel in [Kernel::Compact, Kernel::Gaussian] {
-                let fp = FrameParams { kernel, ..fp };
-                for &emax in &[1e-2f64, 1.0, 50.0] {
-                    let dist = 20.0f64;
-                    let dirv = DVec3::new((130.3 - 128.0) / focal, -(126.6 - 128.0) / focal, -1.0).normalize();
-                    let lum = (emax * 4.0 * std::f64::consts::PI * dist * dist / fp.exposure_scale as f64) as f32;
-                    let star = GpuStar::new((dirv * dist).as_vec3().to_array(), lum, 5772.0);
-                    let range = r.alloc_stars(&[star])?;
-                    let draw =
-                        StarDraw { first: range.first, count: 1, bright_count: 1, min_dist: 19.0, offset_now: Vec3::ZERO, offset_open: Vec3::ZERO, near_radius: 0.0 };
-                    r.request_hdr_readback();
-                    r.render(&fp, &[draw], &[], Vec3::ZERO, None)?;
-                    r.free_stars(range);
-                    let p = probe(&r.take_hdr_readback().context("sem readback HDR")?, 0.01);
-                    let d2 = Vec3::from_array(star.pos).as_dvec3().length_squared();
-                    let e = star.lum_v() as f64 * fp.exposure_scale as f64 / (4.0 * std::f64::consts::PI * d2) * lut_color(&lut, star.packed)[1];
-                    worst = worst.max((p.sum[1] / e - 1.0).abs());
-                }
+            for &emax in &[1e-2f64, 1.0, 2.0, 50.0] {
+                let dist = 20.0f64;
+                let dirv = DVec3::new((130.3 - 128.0) / focal, -(126.6 - 128.0) / focal, -1.0).normalize();
+                let lum = (emax * 4.0 * std::f64::consts::PI * dist * dist / fp.exposure_scale as f64) as f32;
+                let star = GpuStar::new((dirv * dist).as_vec3().to_array(), lum, 5772.0);
+                let range = r.alloc_stars(&[star])?;
+                let draw = StarDraw { first: range.first, count: 1, bright_count: 1, min_dist: 19.0, offset_now: Vec3::ZERO, offset_open: Vec3::ZERO, near_radius: 0.0 };
+                r.request_hdr_readback();
+                r.render(&fp, &[draw], &[], Vec3::ZERO, None)?;
+                r.free_stars(range);
+                let p = probe(&r.take_hdr_readback().context("sem readback HDR")?);
+                let d2 = Vec3::from_array(star.pos).as_dvec3().length_squared();
+                let e = star.lum_v() as f64 * fp.exposure_scale as f64 / (4.0 * std::f64::consts::PI * d2) * lut_color(&lut, star.packed)[1];
+                worst = worst.max((p.sum[1] / e - 1.0).abs());
             }
             let ok = worst <= SUM_TOL;
-            println!("RGBA16F: estrela isolada (2 kernels), |soma| máx {:.3}%  {}", worst * 100.0, if ok { "ok" } else { "FALHOU" });
+            println!("RGBA16F: estrela isolada (E = 0.01 … 50), |soma| máx {:.3}%  {}", worst * 100.0, if ok { "ok" } else { "FALHOU" });
             extra_fail += !ok as i32;
             v |= report_validation(r);
         }
@@ -1146,7 +1040,7 @@ mod selftest {
     /// 300k estrelas em 64 chunks espalhadas pela tela: soma total = Σ energias. Exercita a fila de
     /// uploads (orçamento pequeno), draws pulados, near_radius por draw e free/alloc.
     fn field_test(c: &mut Ctx) -> Result<Row> {
-        let mut row = Row::new(format!("{} campo 300k estrelas / 64 chunks (soma total)", kernel_name(c.fp.kernel)), false);
+        let mut row = Row::new("campo 300k estrelas / 64 chunks (soma total)".into());
         let mut rng = Rng::new(7);
         let exposure = c.fp.exposure_scale as f64;
         let mut tun = c.r.tuning();
@@ -1219,7 +1113,7 @@ mod selftest {
         let check = |c: &mut Ctx, draws: &[StarDraw], expect: &[f64; 3], what: &str, row: &mut Row| -> Result<()> {
             c.r.request_hdr_readback();
             c.r.render(&c.fp, draws, &[], Vec3::ZERO, None)?;
-            let p = probe(&c.r.take_hdr_readback().context("sem readback HDR")?, 0.01);
+            let p = probe(&c.r.take_hdr_readback().context("sem readback HDR")?);
             let mut se = 0f64;
             for i in 0..3 {
                 let x = p.sum[i] / expect[i] - 1.0;
@@ -1259,7 +1153,7 @@ mod selftest {
             // Recalcula a partir da diferença: desenha só os mantidos duas vezes (antes/depois do realoc).
             c.r.request_hdr_readback();
             c.r.render(&c.fp, &kept, &[], Vec3::ZERO, None)?;
-            let p = probe(&c.r.take_hdr_readback().context("sem readback HDR")?, 0.01);
+            let p = probe(&c.r.take_hdr_readback().context("sem readback HDR")?);
             expect_kept.copy_from_slice(&p.sum);
         }
         for _ in 0..4 {
@@ -1385,7 +1279,7 @@ mod scene {
     /// Monta os draws do quadro: culling de frustum por chunk (esfera) e cortes por prefixo.
     pub fn update(s: &mut Scene, r: &Renderer, fp: &FrameParams, cam_now: DVec3, cam_open: DVec3, aspect: f32) {
         s.draws.clear();
-        let bright = r.bright_energy_threshold(fp) as f64;
+        let bright = r.bright_energy_threshold() as f64;
         let k = fp.exposure_scale as f64 / (4.0 * std::f64::consts::PI);
         let view = fp.view_now.as_dmat3();
         let tan_y = (0.5 * fp.fov_y as f64).tan();
@@ -1483,7 +1377,7 @@ mod scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn screenshot(video: &sdl3::VideoSubsystem, path: PathBuf, frames: u32, motion_blur: bool, ui: bool, w: u32, h: u32, m_white: Option<f64>, spin: f64, kernel: Kernel) -> Result<i32> {
+    pub fn screenshot(video: &sdl3::VideoSubsystem, path: PathBuf, frames: u32, motion_blur: bool, ui: bool, w: u32, h: u32, m_white: Option<f64>, spin: f64, instrument: Instrument) -> Result<i32> {
         let cfg = RendererConfig { vsync: false, star_capacity: 4 << 20, validation: true, ..Default::default() };
         let mut gfx = create_gfx(video, "sv-render screenshot", w, h, true, cfg)?;
         let r = &mut gfx.renderer;
@@ -1491,7 +1385,7 @@ mod scene {
         let mut scene = build(r, 2_000_000, 42)?;
         let mut fp = default_frame(photometry::exposure_scale(m_white.unwrap_or(5.0)) as f32);
         fp.motion_blur = motion_blur;
-        fp.kernel = kernel;
+        fp.instrument = instrument;
         let hud = Hud::new();
         let frames = frames.max(4);
         for i in 0..frames {
@@ -1508,17 +1402,17 @@ mod scene {
             let ui_frame = ui.then(|| hud.frame(w, h, &stats_lines(r, &format!("quadro {i}"))));
             r.render(&fp, &scene.draws, &scene.near_gpu, (cam(t) - cam(t - 0.5)).as_vec3(), ui_frame)?;
         }
-        for l in stats_lines(r, &format!("{w}x{h}, {} quadros, kernel {:?}", frames, kernel)) {
+        for l in stats_lines(r, &format!("{w}x{h}, {} quadros, {}", frames, instrument_name(instrument))) {
             println!("{l}");
         }
         Ok(report_validation(r))
     }
 
-    /// Mostruário do kernel: grade de estrelas isoladas, colunas = energia do canal mais forte
-    /// (E/S de 0.25 a 1000), linhas = temperatura (2500 K a 40000 K), posições sub-pixel variadas.
+    /// Mostruário do instrumento: grade de estrelas isoladas, colunas = energia do canal mais forte
+    /// (0.25 a 1000, branco = 1), linhas = temperatura (2500 K a 40000 K), posições sub-pixel variadas.
     /// Com `trail_px` > 0 a câmera gira durante o obturador (rastro de ~trail_px no ângulo dado).
     /// Devolve (código, largura, altura) da imagem.
-    pub fn showcase(video: &sdl3::VideoSubsystem, path: PathBuf, kernel: Kernel, trail_px: f64, angle_deg: f64) -> Result<(i32, u32, u32)> {
+    pub fn showcase(video: &sdl3::VideoSubsystem, path: PathBuf, instrument: Instrument, trail_px: f64, angle_deg: f64) -> Result<(i32, u32, u32)> {
         const ENERGIES: [f64; 9] = [0.25, 1.0, 2.0, 4.0, 8.0, 16.0, 60.0, 250.0, 1000.0];
         const TEFFS: [f32; 6] = [2500.0, 3500.0, 5772.0, 9000.0, 15000.0, 40000.0];
         let pitch = 44.0 + trail_px.ceil();
@@ -1530,7 +1424,7 @@ mod scene {
         let lut = sv_core::color::build_color_lut(sv_core::color::DEFAULT_WHITE_K);
         r.set_color_lut(&lut);
         let mut fp = default_frame(1.0);
-        fp.kernel = kernel;
+        fp.instrument = instrument;
         fp.dither = false;
         let focal = 0.5 * h as f64 / (0.5 * fp.fov_y as f64).tan();
         if trail_px > 0.0 {
@@ -1568,22 +1462,58 @@ mod scene {
         r.render(&fp, &draws, &[], Vec3::ZERO, None)?;
         let s = r.stats();
         println!(
-            "mostruário {w}x{h}, kernel {:?}, rastro {trail_px} px a {angle_deg}°: colunas E/S = {:?}; linhas T = {:?} K; draws p/pr/q = {}/{}/{}",
-            kernel, ENERGIES, TEFFS, s.point_draws, s.trail_point_draws, s.quad_draws
+            "mostruário {w}x{h}, {}, rastro {trail_px} px a {angle_deg}°: colunas E = {:?}; linhas T = {:?} K; draws p/pr/q = {}/{}/{}",
+            instrument_name(instrument), ENERGIES, TEFFS, s.point_draws, s.trail_point_draws, s.quad_draws
         );
         Ok((report_validation(r), w, h))
     }
 
-    pub fn interactive(video: &sdl3::VideoSubsystem, pump: &mut sdl3::EventPump, hidden: bool, max_frames: Option<u64>, kernel: Kernel) -> Result<i32> {
+    /// Laboratório dos picos: UMA estrela (energia E no canal mais forte, `teff`) no centro de uma
+    /// tela 800×800 preta, sem rastro, e recortes ao longo do braço de 45° (para cima e à direita):
+    /// `_perto` (r ≈ 0–90 px, ×8) e `_longe` (r ≈ 85–310 px, ×4).
+    pub fn spikelab(video: &sdl3::VideoSubsystem, path: PathBuf, instrument: Instrument, energy: f64, teff: f32) -> Result<i32> {
+        let (w, h) = (800u32, 800u32);
+        let cfg = RendererConfig { vsync: false, star_capacity: 1 << 10, validation: true, width: w, height: h, ..Default::default() };
+        let mut gfx = create_gfx(video, "sv-render spikelab", w, h, true, cfg)?;
+        let r = &mut gfx.renderer;
+        let (w, h) = r.extent();
+        let lut = sv_core::color::build_color_lut(sv_core::color::DEFAULT_WHITE_K);
+        r.set_color_lut(&lut);
+        let mut fp = default_frame(1.0);
+        fp.instrument = instrument;
+        fp.dither = false;
+        let focal = 0.5 * h as f64 / (0.5 * fp.fov_y as f64).tan();
+        let (cx, cy) = ((w / 2) as f64 + 0.3, (h / 2) as f64 + 0.6);
+        let dir = DVec3::new((cx - 0.5 * w as f64) / focal, -(cy - 0.5 * h as f64) / focal, -1.0).normalize();
+        let dist = 10.0f64;
+        let probe = GpuStar::new([0.0; 3], 1.0, teff);
+        let c = lut_color(&lut, probe.packed);
+        let lum = energy / c[0].max(c[1]).max(c[2]) * 4.0 * std::f64::consts::PI * dist * dist / fp.exposure_scale as f64;
+        let range = r.alloc_stars(&[GpuStar::new((dir * dist).as_vec3().to_array(), lum as f32, teff)])?;
+        let draws = [StarDraw { first: range.first, count: 1, bright_count: 1, min_dist: dist as f32 * 0.9, offset_now: Vec3::ZERO, offset_open: Vec3::ZERO, near_radius: 0.0 }];
+        for i in 0..6 {
+            if i == 5 {
+                r.request_screenshot(path.clone());
+            }
+            r.render(&fp, &draws, &[], Vec3::ZERO, None)?;
+        }
+        r.render(&fp, &draws, &[], Vec3::ZERO, None)?;
+        let (x0, y0) = (cx as u32, cy as u32);
+        crop_png_as(&path, x0 - 4, y0 - 68, 72, 72, 8, "perto")?;
+        crop_png_as(&path, x0 + 56, y0 - 222, 168, 168, 4, "longe")?;
+        Ok(report_validation(r))
+    }
+
+    pub fn interactive(video: &sdl3::VideoSubsystem, pump: &mut sdl3::EventPump, hidden: bool, max_frames: Option<u64>, instrument: Instrument) -> Result<i32> {
         use sdl3::event::{Event, WindowEvent};
         use sdl3::keyboard::Keycode;
         let cfg = RendererConfig { vsync: true, star_capacity: 8 << 20, validation: cfg!(debug_assertions) || hidden, ..Default::default() };
-        let mut gfx = create_gfx(video, "sv-render — starfield (Esc sai; K kernel; M motion blur; T tonemap; +/- exposição; Espaço pausa)", 1600, 900, hidden, cfg)?;
+        let mut gfx = create_gfx(video, "sv-render — starfield (Esc sai; I instrumento; M motion blur; +/- exposição; Espaço pausa)", 1600, 900, hidden, cfg)?;
         let mut scene = build(&mut gfx.renderer, 2_000_000, 42)?;
         let mut frame_no = 0u64;
         let mut m_white = 5.0f64;
         let mut fp = default_frame(photometry::exposure_scale(m_white) as f32);
-        fp.kernel = kernel;
+        fp.instrument = instrument;
         let hud = Hud::new();
         let mut t = 0f64;
         let mut paused = false;
@@ -1598,15 +1528,14 @@ mod scene {
                 fp.motion_blur = !fp.motion_blur;
             }
             if hidden && frame_no % 80 == 60 {
-                fp.kernel = if fp.kernel == Kernel::Compact { Kernel::Gaussian } else { Kernel::Compact };
+                fp.instrument = toggle_instrument(fp.instrument);
             }
             for ev in pump.poll_iter() {
                 match ev {
                     Event::Quit { .. } | Event::KeyDown { keycode: Some(Keycode::Escape), .. } => break 'main,
                     Event::KeyDown { keycode: Some(k), repeat: false, .. } => match k {
                         Keycode::M => fp.motion_blur = !fp.motion_blur,
-                        Keycode::K => fp.kernel = if fp.kernel == Kernel::Compact { Kernel::Gaussian } else { Kernel::Compact },
-                        Keycode::T => fp.tonemap = if fp.tonemap == Tonemap::Clip { Tonemap::HuePreserve } else { Tonemap::Clip },
+                        Keycode::I => fp.instrument = toggle_instrument(fp.instrument),
                         Keycode::Space => paused = !paused,
                         Keycode::Equals | Keycode::KpPlus => m_white += 0.5,
                         Keycode::Minus | Keycode::KpMinus => m_white -= 0.5,
@@ -1642,7 +1571,7 @@ mod scene {
             update(&mut scene, &gfx.renderer, &fp, cam(t), cam(t_open), w as f32 / h as f32);
             let lines = stats_lines(
                 &gfx.renderer,
-                &format!("{fps:5.1} fps  m_white {m_white:.1}  kernel {:?}  motion blur {}  tonemap {:?}", fp.kernel, if fp.motion_blur { "ON" } else { "off" }, fp.tonemap),
+                &format!("{fps:5.1} fps  m_white {m_white:.1}  {}  motion blur {}", instrument_name(fp.instrument), if fp.motion_blur { "ON" } else { "off" }),
             );
             let ui = hud.frame(w, h, &lines);
             gfx.renderer.render(&fp, &scene.draws, &scene.near_gpu, (cam(t) - cam(t_open)).as_vec3(), Some(ui))?;
@@ -1674,14 +1603,9 @@ mod bench {
         let tx = n_chunks.div_ceil(ty);
         let focal = 0.5 * h as f64 / (0.5 * fp.fov_y as f64).tan();
         let exposure = fp.exposure_scale as f64;
-        // Limiar de "grande" mais baixo entre os dois kernels, com e sem motion blur: o mesmo campo
-        // (e o mesmo prefixo bright_count) serve a todas as medidas.
-        let mut bright = f64::INFINITY;
-        for kernel in [Kernel::Compact, Kernel::Gaussian] {
-            for motion_blur in [false, true] {
-                bright = bright.min(r.bright_energy_threshold(&FrameParams { kernel, motion_blur, ..*fp }) as f64);
-            }
-        }
+        // Limiar do passe brilhante (não depende do quadro): o mesmo campo (e o mesmo prefixo
+        // bright_count) serve a todas as medidas.
+        let bright = r.bright_energy_threshold() as f64;
         let mut rng = Rng::new(1234);
         let mut field = Field { draws: Vec::with_capacity(n_chunks), ranges: Vec::with_capacity(n_chunks), alloc_s: 0.0 };
         let mut stars: Vec<GpuStar> = Vec::with_capacity(per_chunk);
@@ -1793,7 +1717,7 @@ mod bench {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(video: &sdl3::VideoSubsystem, w: u32, h: u32, sizes_m: &[f64], formats: &[u32], kernels: &[Kernel], frames: u32, validation: bool) -> Result<i32> {
+    pub fn run(video: &sdl3::VideoSubsystem, w: u32, h: u32, sizes_m: &[f64], formats: &[u32], frames: u32, validation: bool) -> Result<i32> {
         let mut code = 0;
         let mut lines = Vec::new();
         let mut upload_lines = Vec::new();
@@ -1861,9 +1785,7 @@ mod bench {
                     if std::env::var("SV_BENCH_MODES").is_ok_and(|m| !m.split(',').any(|x| mode.starts_with(x))) {
                         continue;
                     }
-                    for &kernel in kernels {
                     let mut fp = fp;
-                    fp.kernel = kernel;
                     let mut tun = base_tun;
                     tun.force_quads = mode == "tudo-em-quads";
                     tun.trail_point_max_px = if mode.ends_with("(quads)") { 0.0 } else { env_f64("SV_BENCH_TPM", tun.trail_point_max_px as f64) as f32 };
@@ -1880,10 +1802,9 @@ mod bench {
                     let t = measure(r, &fp, &field.draws, frames)?;
                     let st = r.stats();
                     let line = format!(
-                        "{:>5.1}M  RGBA{:<3}  {:<8} {:<16} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>9.1}   {:>4}/{:>4}/{:<4} {:>5.2}M/{:>5.2}M/{:<5.2}M",
+                        "{:>5.1}M  RGBA{:<3}  {:<16} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>9.1}   {:>4}/{:>4}/{:<4} {:>5.2}M/{:>5.2}M/{:<5.2}M",
                         m,
                         if fmt == 16 { "16F" } else { "32F" },
-                        format!("{kernel:?}"),
                         mode,
                         t.points,
                         t.trail,
@@ -1902,7 +1823,6 @@ mod bench {
                     );
                     println!("{line}");
                     lines.push(line);
-                    }
                 }
                 for range in field.ranges {
                     r.free_stars(range);
@@ -1918,8 +1838,8 @@ mod bench {
         println!();
         println!("tempos de GPU (timestamp queries) em ms por quadro; parede/CPU em ms; M estrelas/s = N / GPU total");
         println!(
-            "{:>6}  {:<7}  {:<8} {:<16} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}   {:<14} {}",
-            "N", "formato", "kernel", "modo", "pontos", "p.rastro", "quads", "compos.", "GPU tot", "parede", "CPU", "Mestr/s", "draws p/pr/q", "estrelas p/pr/q"
+            "{:>6}  {:<7}  {:<16} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}   {:<14} {}",
+            "N", "formato", "modo", "pontos", "p.rastro", "quads", "compos.", "GPU tot", "parede", "CPU", "Mestr/s", "draws p/pr/q", "estrelas p/pr/q"
         );
         for l in &lines {
             println!("{l}");
@@ -2402,18 +2322,68 @@ mod skytest {
         g(x1, y1) - g(x0, y1) - g(x1, y0) + g(x0, y0)
     }
 
-    /// Vistas (rotação, fov) para uma câmera: de dentro, 6 direções (céu todo); de fora, o centro.
+    /// Vistas (rotação, fov) para uma câmera: de dentro, 6 direções (céu todo) + uma estreita (15°);
+    /// de fora, o centro com a galáxia inteira e com 10°.
     fn views(cam: DVec3) -> Vec<(Mat3, f32)> {
         if cam.length() > 20000.0 {
             let fov = (2.0 * (24000.0 / cam.length()).atan()).to_degrees() as f32;
-            vec![(look_at(-cam), fov)]
+            vec![(look_at(-cam), fov), (look_at(-cam), 10.0)]
         } else {
             // Eixos girados (não alinhados às faces do cubemap).
             let rot = glam::DQuat::from_euler(glam::EulerRot::ZXY, 0.37, 0.21, 0.11);
-            [DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z].iter().map(|&d| (look_at(rot * d), 75.0)).collect()
+            let mut v: Vec<(Mat3, f32)> = [DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z].iter().map(|&d| (look_at(rot * d), 75.0)).collect();
+            v.push((look_at(rot * DVec3::X), 15.0));
+            v
         }
     }
 
+    /// Brilho difuso por pixel × FOV: com m_white_eff = m_white + 5·log10(tan 30°/tan(fov/2)) (o que o
+    /// app passa) e m_lim fixo, a média por pixel sobre a mesma região do céu (o campo de 20°) tem
+    /// de ser a mesma com fov 60° e 20°: exposure ∝ tan²(fov/2) compensa Ω do pixel ∝ 1/f². Com o
+    /// cubemap só e com o mapa de detalhe.
+    fn fov_check(r: &mut Renderer) -> Result<i32> {
+        let (w, h) = r.extent();
+        let cam = cameras()[3].1;
+        let view = look_at(-cam);
+        let patch_px = r.tuning().unresolved_patch_px;
+        println!();
+        println!("BRILHO DIFUSO × FOV (30 kpc, centro da galáxia, m_white 5 efetivo, m_lim 12): média por pixel no campo de 20°");
+        let mut fail = 0;
+        for (mode, px) in [("cubo", 0.0), ("mapa", patch_px)] {
+            let mut t = r.tuning();
+            t.unresolved_patch_px = px;
+            r.set_tuning(t);
+            let mut means = Vec::new();
+            for fov in [60.0f32, 20.0] {
+                let m_eff = 5.0 + 5.0 * ((30f64).to_radians().tan() / (0.5 * fov as f64).to_radians().tan()).log10();
+                let fp = sky_frame(cam, view, fov, m_eff, 12.0, true, true);
+                let img = converge(r, &fp, &[])?;
+                // Região do campo de 20° na imagem: fração tan10°/tan(fov/2) de cada eixo, centrada.
+                let k = (10f64).to_radians().tan() / (0.5 * fov as f64).to_radians().tan();
+                let (hx, hy) = (0.5 * w as f64 * k, 0.5 * h as f64 * k);
+                let (mut s, mut n) = (0.0, 0u64);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (dx, dy) = (x as f64 + 0.5 - 0.5 * w as f64, y as f64 + 0.5 - 0.5 * h as f64);
+                        if dx.abs() < hx && dy.abs() < hy {
+                            let p = &img.data[((y * w + x) * 4) as usize..][..3];
+                            s += (p[0] + p[1] + p[2]) as f64;
+                            n += 1;
+                        }
+                    }
+                }
+                means.push(s / n as f64);
+            }
+            let d = means[1] / means[0] - 1.0;
+            let ok = d.abs() <= 0.01;
+            fail += !ok as i32;
+            println!("{mode:<6} fov 60°: {:.4e}  fov 20°: {:.4e}  razão − 1 = {:+.3}%  {}", means[0], means[1], d * 100.0, if ok { "ok" } else { "FALHOU" });
+        }
+        let mut t = r.tuning();
+        t.unresolved_patch_px = patch_px;
+        r.set_tuning(t);
+        Ok(fail)
+    }
     pub struct UnresStats {
         pub n: usize,
         pub p50: f64,
@@ -2455,9 +2425,11 @@ mod skytest {
         let m_lim = env_f64("SV_UNRES_MLIM", 12.0) as f32;
         let m_white = 3.0;
         let accum = r.tuning().unresolved_accum_max;
+        let patch_px = r.tuning().unresolved_patch_px;
         let mut t = r.tuning();
         t.sky_update_frames = 1;
         t.unresolved_res = env_f64("SV_UNRES_F", t.unresolved_res as f64) as u32;
+        t.unresolved_max_steps = env_f64("SV_UNRES_MAXSTEPS", t.unresolved_max_steps as f64) as u32;
         r.set_tuning(t);
         let step = env_f64("SV_UNRES_STEP", 0.5) as f32;
         println!();
@@ -2466,7 +2438,7 @@ mod skytest {
             t.unresolved_res
         );
         println!("erro relativo em R+G+B por pixel (16×9 pixels por vista; ignora pixels < 1e-4 do máximo da referência)");
-        println!("{:<20} {:<7} {:<26} {:>5} {:>8} {:>8} {:>8} {:>9} {:>9}", "câmera", "poeira", "montagens", "n", "p50", "p95", "máx", "viés méd", "Σgpu/Σcpu");
+        println!("{:<20} {:<7} {:<44} {:>5} {:>8} {:>8} {:>8} {:>9} {:>9}", "câmera", "poeira", "montagens", "n", "p50", "p95", "máx", "viés méd", "Σgpu/Σcpu");
         let mut fail = 0;
         for dust in [false, true] {
             for (name, cam) in cameras() {
@@ -2494,14 +2466,17 @@ mod skytest {
                     l.map(|v| v * exposure * omega)
                 });
                 let cpu_s = t0.elapsed().as_secs_f64();
-                for (label, acc) in [("1", 1u32), ("acumulado", accum)] {
+                // Só o cubemap (mapa de detalhe desligado) e com o mapa de detalhe (padrão).
+                for (mode, px, label, acc) in [("cubo", 0.0, "1", 1u32), ("cubo", 0.0, "acumulado", accum), ("mapa", patch_px, "1", 1), ("mapa", patch_px, "acumulado", accum)] {
                     let mut t = r.tuning();
                     t.unresolved_accum_max = acc;
+                    t.unresolved_patch_px = px;
                     r.set_tuning(t);
                     let mut all_samples: Vec<(usize, [f64; 3])> = Vec::new();
                     let mut all_gpu: Vec<f32> = Vec::new();
                     let mut n_acc = 0;
                     let mut f_now = 0;
+                    let mut p_now = [0u32; 2];
                     for (vi, (view, fov)) in vs.iter().enumerate() {
                         let fp = FrameParams { unresolved_step_scale: step, ..sky_frame(cam, *view, *fov, m_white, m_lim, dust, true) };
                         // Converge: até `acc` montagens acumuladas (o orçamento por quadro pode
@@ -2521,6 +2496,7 @@ mod skytest {
                         r.render(&fp, &[], &[], Vec3::ZERO, None)?;
                         n_acc = r.stats().unresolved_accum;
                         f_now = r.stats().unresolved_res_now;
+                        p_now = r.stats().unresolved_patch_now;
                         let img = r.take_hdr_readback().context("sem readback HDR")?;
                         // Junta as vistas numa lista só (índices deslocados).
                         let base = all_gpu.len() / 4;
@@ -2534,28 +2510,33 @@ mod skytest {
                     let img = HdrImage { width: w, height: h * vs.len() as u32, data: all_gpu };
                     let s = compare(&all_samples, &img);
                     let ok = s.p95 <= 0.03 && s.bias.abs() <= 0.01 && s.sum_ratio.abs() <= 0.01;
-                    if label != "1" && !ok {
+                    // Critério só no acumulado com o mapa de detalhe (padrão); o cubemap sozinho é referência
+                    // (com campo estreito o texel dele cobre vários pixels).
+                    let counted = label != "1" && mode == "mapa";
+                    if counted && !ok {
                         fail += 1;
                     }
                     println!(
-                        "{:<20} {:<7} {:<26} {:>5} {:>7.2}% {:>7.2}% {:>7.2}% {:>+8.2}% {:>+8.2}%  {}{}",
+                        "{:<20} {:<7} {:<44} {:>5} {:>7.2}% {:>7.2}% {:>7.2}% {:>+8.2}% {:>+8.2}%  {}{}",
                         name,
                         if dust { "sim" } else { "não" },
-                        format!("{label} (n={n_acc}, F={f_now})"),
+                        format!("{label} {mode} (n={n_acc}, F={f_now}{})", if p_now[0] > 0 { format!(", {}x{}", p_now[0], p_now[1]) } else { String::new() }),
                         s.n,
                         s.p50 * 100.0,
                         s.p95 * 100.0,
                         s.max * 100.0,
                         s.bias * 100.0,
                         s.sum_ratio * 100.0,
-                        if ok { "ok" } else if label == "1" { "-" } else { "FALHOU" },
-                        if label == "1" { format!("  (CPU {cpu_s:.1} s)") } else { String::new() }
+                        if ok { "ok" } else if !counted { "-" } else { "FALHOU" },
+                        if label == "1" && mode == "cubo" { format!("  (CPU {cpu_s:.1} s)") } else { String::new() }
                     );
                 }
             }
         }
+        fail += fov_check(r)?;
         let mut t = r.tuning();
         t.unresolved_accum_max = accum;
+        t.unresolved_patch_px = patch_px;
         t.sky_update_frames = sv_render::Tuning::default().sky_update_frames;
         r.set_tuning(t);
         fail += report_validation(r);
@@ -2628,7 +2609,7 @@ mod skytest {
     /// Draws do quadro (cortes por prefixo como no app).
     pub fn draws(r: &Renderer, l: &Loaded, fp: &FrameParams) -> Vec<StarDraw> {
         let k = fp.exposure_scale as f64 / (4.0 * std::f64::consts::PI);
-        let bright = r.bright_energy_threshold(fp) as f64;
+        let bright = r.bright_energy_threshold() as f64;
         let cam = fp.camera_pos;
         let mut v = Vec::new();
         for (c, half, range, lums) in &l.draws_src {
@@ -2666,7 +2647,11 @@ mod skytest {
     }
 
     /// Renderiza até a luz não resolvida convergir e lê o alvo HDR.
+    /// Orçamento dos mapas do céu só enquanto converge (o mapa de detalhe em 1440p leva ~2000 quadros
+    /// para acumular com o orçamento padrão de 1 ms).
     pub fn converge(r: &mut Renderer, fp: &FrameParams, draws: &[StarDraw]) -> Result<HdrImage> {
+        let t0 = r.tuning();
+        r.set_tuning(sv_render::Tuning { sky_budget_ms: t0.sky_budget_ms.max(20.0), ..t0 });
         let mut guard = 0;
         loop {
             r.render(fp, draws, &[], Vec3::ZERO, None)?;
@@ -2680,6 +2665,7 @@ mod skytest {
                 bail!("não convergiu");
             }
         }
+        r.set_tuning(t0);
         r.request_hdr_readback();
         r.render(fp, draws, &[], Vec3::ZERO, None)?;
         r.take_hdr_readback().context("sem readback HDR")
@@ -2924,7 +2910,9 @@ mod skytest {
         let (w, h) = r.extent();
         let sun = sv_core::frame::SUN_POS;
         let out = DVec3::new(-0.5, -0.35, 0.79).normalize();
-        let t = r.tuning();
+        let mut t = r.tuning();
+        t.unresolved_patch_px = env_f64("SV_PATCH_PX", t.unresolved_patch_px as f64) as f32;
+        r.set_tuning(t);
         println!();
         println!(
             "BENCH CÉU {w}x{h}: campo {}²×{} (sub {}), cubemap {}²×6, {} quadros por montagem, acumula até {}, {frames} quadros medidos",
@@ -2966,11 +2954,12 @@ mod skytest {
                                 let s = r.stats();
                                 if env_f64("SV_SKYBENCH_TRACE", 0.0) != 0.0 && i < 26 {
                                     println!(
-                                        "      q{i}: campo {:.3} ms ({} linhas) cubo {:.3} ms ({} linhas, F={}) urg {}/{}",
+                                        "      q{i}: campo {:.3} ms ({} linhas) cubo+mapa {:.3} ms ({} linhas, {} blocos, F={}) urg {}/{}",
                                         s.gpu_ext_field_ms,
                                         s.ext_field_rows,
                                         s.gpu_unresolved_build_ms,
                                         s.unresolved_rows,
+                                        s.unresolved_patch_tiles,
                                         s.unresolved_res_now,
                                         s.ext_field_urgent,
                                         s.unresolved_urgent
@@ -3036,11 +3025,49 @@ mod skytest {
                 );
             }
         }
+        // Zoom 60° → 20° (30 kpc, centro da galáxia), com tudo convergido em 60°: quadros até a
+        // 1ª prévia e até o mapa de detalhe na resolução cheia, custo médio de montagem por quadro
+        // nesse intervalo e por texel (prévias + cheia).
+        for dust in [false, true] {
+            let cam0 = out * 30000.0;
+            let fp60 = sky_frame(cam0, look_at(-cam0), 60.0, 7.0, 14.0, dust, true);
+            let fp20 = FrameParams { fov_y: 20f32.to_radians(), ..fp60 };
+            let mut guard = 0;
+            while guard < 8 || r.stats().unresolved_accum < t.unresolved_accum_max {
+                r.render(&fp60, &[], &[], Vec3::ZERO, None)?;
+                guard += 1;
+                if guard > 20000 {
+                    bail!("não convergiu em 60°");
+                }
+            }
+            let full = r.stats().unresolved_patch_now; // mesma tela: as prévias têm menos texels
+            let (mut q_prev, mut q_full, mut ms) = (0u32, 0u32, 0f64);
+            for i in 1..=20000u32 {
+                r.render(&fp20, &[], &[], Vec3::ZERO, None)?;
+                let s = r.stats();
+                ms += s.gpu_unresolved_build_ms as f64;
+                if q_prev == 0 && s.unresolved_patch_now[0] > 0 && s.unresolved_patch_now[0] < full[0] {
+                    q_prev = i;
+                }
+                if i > 4 && s.unresolved_accum >= 1 {
+                    q_full = i;
+                    break;
+                }
+            }
+            let [pw, ph] = r.stats().unresolved_patch_now;
+            let texels = (pw * ph + pw.div_ceil(2) * ph.div_ceil(2) + pw.div_ceil(4) * ph.div_ceil(4)) as f64;
+            println!(
+                "zoom 60°→20°, 30 kpc, poeira {}: prévia em {q_prev} quadros, mapa {pw}x{ph} em {q_full} quadros; montagem {:.3} ms/quadro, {:.1} ns/texel",
+                if dust { "sim" } else { "não" },
+                ms / q_full.max(1) as f64,
+                ms * 1e6 / texels
+            );
+        }
         Ok(0)
     }
 
     // ------------------------------------------------------------------------------------------
-    // 7. Vitrine da PSF do instrumento: 3 modos × fiel/comprimida em estrelas brilhantes reais
+    // 7. Vitrine da PSF do instrumento: telescópio e olho em estrelas brilhantes reais
     // ------------------------------------------------------------------------------------------
 
     /// Grade cols × linhas de recortes (x, y, w, h) das imagens (1×), ou das imagens inteiras
@@ -3085,8 +3112,8 @@ mod skytest {
         Ok(())
     }
 
-    /// `--fx-shots DIR`: Sirius/Canopus (do Sol) e o Sol a 30 UA, m_branco 7 (SV_FX_MW), nos 3
-    /// instrumentos × fiel/comprimida. SV_FX_KERNEL=gaussian troca o kernel do núcleo.
+    /// `--fx-shots DIR`: Sirius/Canopus (do Sol), o Sol a 30/300/3000 UA e a 0.3 UA (disco resolvido) e
+    /// Sirius a 0.05 pc, m_branco 7 (SV_FX_MW), nos 2 instrumentos (telescópio e olho).
     pub fn fx_shots(video: &sdl3::VideoSubsystem, dir: PathBuf) -> Result<i32> {
         let t0 = Instant::now();
         let hyg = sv_catalog::find_hyg_file().context("catálogo HYG não encontrado (data/hyg)")?;
@@ -3129,18 +3156,40 @@ mod skytest {
             println!("PSF: λ/D = {ld:.3} px, R_t = {rt:.1} px, normalização RGB = {norm:.4?} ({:.2} s)", t0.elapsed().as_secs_f64());
         }
         let (w, h) = r.extent();
-        let kernel = if std::env::var("SV_FX_KERNEL").is_ok_and(|k| k.starts_with('g')) { Kernel::Gaussian } else { Kernel::Compact };
         let mw = env_f64("SV_FX_MW", 7.0);
         let fov = 60.0f32;
         let focal = 0.5 * h as f64 / (0.5 * (fov as f64).to_radians()).tan();
         let au = 4.848_136_8e-6;
         let sirius = gal_dir(227.23, -8.89);
         let canopus = gal_dir(261.21, -25.29);
-        let sun_cam = sun.pos - DVec3::X * 30.0 * au;
-        // (nome, câmera, direção de visada, alvo do recorte)
-        let scenes = [("fx_sirius", sun.pos, (sirius + canopus).normalize(), sirius), ("fx_sun30au", sun_cam, DVec3::X, DVec3::X)];
+        // Sirius do catálogo (a estrela mais luminosa a < 0.5° da direção dele, a 2–3.5 pc do Sol).
+        let sirius_star = cat
+            .stars
+            .iter()
+            .filter(|s| s.catalog_index != sv_core::Star::PROCEDURAL)
+            .filter(|s| {
+                let d = s.pos - sun.pos;
+                let l = d.length();
+                (2.0..3.5).contains(&l) && d.dot(sirius) / l > 0.5f64.to_radians().cos()
+            })
+            .max_by(|a, b| a.lum_v.total_cmp(&b.lum_v))
+            .copied()
+            .context("Sirius não está no catálogo")?;
+        let sun_at = |d_au: f64| sun.pos - DVec3::X * d_au * au;
+        // (nome, câmera, direção de visada, alvo do recorte, estrela-alvo na lista near)
+        let scenes = [
+            ("fx_sirius", sun.pos, (sirius + canopus).normalize(), sirius, None),
+            ("fx_sun3au", sun_at(3.0), DVec3::X, DVec3::X, Some(sun)),
+            ("fx_sun30au", sun_at(30.0), DVec3::X, DVec3::X, Some(sun)),
+            ("fx_sun300au", sun_at(300.0), DVec3::X, DVec3::X, Some(sun)),
+            ("fx_sun3000au", sun_at(3000.0), DVec3::X, DVec3::X, Some(sun)),
+            // Disco resolvido (~10 px em 1280×720): disco ⊗ PSF.
+            ("fx_sun03au", sun_at(0.3), DVec3::X, DVec3::X, Some(sun)),
+            ("fx_sirius005pc", sirius_star.pos - sirius * 0.05, sirius, sirius, Some(sirius_star)),
+            ("fx_sirius001pc", sirius_star.pos - sirius * 0.01, sirius, sirius, Some(sirius_star)),
+        ];
         let only = std::env::var("SV_SHOTS").unwrap_or_default();
-        for (name, cam, fwd, target) in scenes {
+        for (name, cam, fwd, target, near_star) in scenes {
             if !only.is_empty() && !only.split(',').any(|x| name.starts_with(x)) {
                 continue;
             }
@@ -3148,82 +3197,82 @@ mod skytest {
             let m_lim = app_m_lim(mw);
             let loaded = load(r, &e.galaxy, cam, &view, fov, w as f32 / h as f32, m_lim, 16e6)?;
             let m_eff = loaded.m_lim_eff.min(m_lim) as f32;
-            // A estrela-alvo vai pela lista near só no caso do Sol (a câmera está a 30 UA dele).
-            let near: Vec<NearStar> = if name == "fx_sun30au" { vec![sun.to_near(cam)] } else { Vec::new() };
+            // A estrela-alvo vai pela lista near (e sai dos chunks: near_radius cobre a distância).
+            let near: Vec<NearStar> = near_star.iter().map(|s| s.to_near(cam)).collect();
             let pc = view.as_dmat3() * target;
             let (tx, ty) = (0.5 * w as f64 + pc.x * focal / -pc.z, 0.5 * h as f64 - pc.y * focal / -pc.z);
             let (cw, ch) = (400u32, 300u32);
             let crop = ((tx - cw as f64 / 2.0).clamp(0.0, (w - cw) as f64) as u32, (ty - ch as f64 / 2.0).clamp(0.0, (h - ch) as f64) as u32, cw, ch);
             let mut tiles = Vec::new();
-            for comp in [Compression::Faithful, Compression::Compressed] {
-                for inst in [Instrument::Compact, Instrument::Telescope, Instrument::Eye] {
-                    let fp = FrameParams { dither: true, kernel, instrument: inst, compression: comp, ..sky_frame(cam, view, fov, mw, m_eff, true, true) };
-                    let mut dr = draws(r, &loaded, &fp);
-                    for d in &mut dr {
-                        d.near_radius = 0.01;
-                    }
-                    converge(r, &fp, &dr)?;
-                    let file = dir.join(format!(
-                        "{name}_{}_{}.png",
-                        match inst {
-                            Instrument::Compact => "compacto",
-                            Instrument::Telescope => "telescopio",
-                            Instrument::Eye => "olho",
-                        },
-                        if comp == Compression::Compressed { "comprimida" } else { "fiel" }
-                    ));
-                    r.request_screenshot(file.clone());
-                    let profile = env_f64("SV_FX_PROFILE", 0.0) != 0.0;
-                    if profile {
-                        r.request_hdr_readback();
-                    }
-                    r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
-                    if let Some(img) = r.take_hdr_readback().filter(|_| profile) {
-                        // Linha horizontal a partir do alvo (diagnóstico dos raios).
-                        let (cx, cy) = (tx as u32, ty as u32);
-                        let row: Vec<String> = (0..24)
-                            .map(|k| {
-                                let x = (cx + k * 8).min(w - 1);
-                                let i = ((cy * w + x) * 4) as usize;
-                                format!("{:.3}", img.data[i + 2])
-                            })
-                            .collect();
-                        println!("    perfil B a partir de ({cx},{cy}), passo 8 px: {}", row.join(" "));
-                    }
-                    for _ in 0..3 {
-                        r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
-                    }
-                    // Média de 40 quadros (os tempos de um quadro só oscilam muito).
-                    let (mut bright, mut cull, mut nearms) = (0.0f32, 0.0f32, 0.0f32);
-                    const N_AVG: usize = 40;
-                    for _ in 0..N_AVG {
-                        r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
-                        let s = r.stats();
-                        bright += s.gpu_bright_ms / N_AVG as f32;
-                        cull += s.gpu_bright_cull_ms / N_AVG as f32;
-                        nearms += s.gpu_near_ms / N_AVG as f32;
-                    }
-                    let s = r.stats();
-                    println!(
-                        "{}: passe brilhante {} desenhadas de {} nos prefixos ({} draws), {:.3} ms GPU (seleção {:.3}); near {:.3} ms; comprimidas {}",
-                        file.file_name().unwrap().to_string_lossy(),
-                        s.bright_drawn,
-                        s.bright_stars,
-                        s.bright_draws,
-                        bright,
-                        cull,
-                        nearms,
-                        s.compressed_stars
-                    );
-                    tiles.push(file);
+            for inst in [Instrument::Telescope, Instrument::Eye] {
+                let fp = FrameParams { dither: true, instrument: inst, ..sky_frame(cam, view, fov, mw, m_eff, true, true) };
+                let mut dr = draws(r, &loaded, &fp);
+                for d in &mut dr {
+                    d.near_radius = if near.is_empty() { 0.01 } else { 0.1 };
                 }
+                converge(r, &fp, &dr)?;
+                let file = dir.join(format!(
+                    "{name}_{}.png",
+                    match inst {
+                        Instrument::Telescope => "telescopio",
+                        Instrument::Eye => "olho",
+                    }
+                ));
+                r.request_screenshot(file.clone());
+                let profile = env_f64("SV_FX_PROFILE", 0.0) != 0.0;
+                if profile {
+                    r.request_hdr_readback();
+                }
+                r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
+                if let Some(img) = r.take_hdr_readback().filter(|_| profile) {
+                    // Linha horizontal a partir do alvo (diagnóstico dos raios).
+                    let (cx, cy) = (tx as u32, ty as u32);
+                    let row: Vec<String> = (0..24)
+                        .map(|k| {
+                            let x = (cx + k * 8).min(w - 1);
+                            let i = ((cy * w + x) * 4) as usize;
+                            format!("{:.3}", img.data[i + 2])
+                        })
+                        .collect();
+                    println!("    perfil B a partir de ({cx},{cy}), passo 8 px: {}", row.join(" "));
+                }
+                for _ in 0..3 {
+                    r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
+                }
+                // Média de 40 quadros (os tempos de um quadro só oscilam muito).
+                let (mut bright, mut cull, mut nearms, mut meter) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                const N_AVG: usize = 40;
+                for _ in 0..N_AVG {
+                    r.render(&fp, &dr, &near, Vec3::ZERO, None)?;
+                    let s = r.stats();
+                    bright += s.gpu_bright_ms / N_AVG as f32;
+                    cull += s.gpu_bright_cull_ms / N_AVG as f32;
+                    nearms += s.gpu_near_ms / N_AVG as f32;
+                    meter += s.gpu_meter_ms / N_AVG as f32;
+                }
+                let s = r.stats();
+                println!(
+                    "{}: passe brilhante {} desenhadas de {} nos prefixos ({} draws), {:.3} ms GPU (seleção {:.3}); near {:.3} ms; medidor {:.4} ms",
+                    file.file_name().unwrap().to_string_lossy(),
+                    s.bright_drawn,
+                    s.bright_stars,
+                    s.bright_draws,
+                    bright,
+                    cull,
+                    nearms,
+                    meter
+                );
+                tiles.push(file);
             }
-            grid(&tiles, 3, None, &dir.join(format!("{name}_grade.png")))?;
-            grid(&tiles, 3, Some(crop), &dir.join(format!("{name}_grade_recorte.png")))?;
+            grid(&tiles, 2, None, &dir.join(format!("{name}_grade.png")))?;
+            grid(&tiles, 2, Some(crop), &dir.join(format!("{name}_grade_recorte.png")))?;
             // Recorte 96×72 ampliado 4× (vizinho mais próximo) em volta do alvo, por imagem.
             let (zx, zy) = ((tx - 48.0).clamp(0.0, (w - 96) as f64) as u32, (ty - 36.0).clamp(0.0, (h - 72) as f64) as u32);
             for t in &tiles {
                 crate::crop_png(t, zx, zy, 96, 72, 4)?;
+                // Pico de difração a 45° (para cima e à direita), 70 px do centro.
+                let (sx, sy) = ((tx + 70.0 - 48.0).clamp(0.0, (w - 96) as f64) as u32, (ty - 70.0 - 36.0).clamp(0.0, (h - 72) as f64) as u32);
+                crate::crop_png_as(t, sx, sy, 96, 72, 4, "pico")?;
             }
             free(r, loaded);
             for _ in 0..3 {

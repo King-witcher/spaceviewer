@@ -41,35 +41,56 @@ pixel já claro estagna (cada parcela < ½ ulp) e a Via Láctea sairia sistemati
 fica disponível só para benchmark. Os valores gravados já estão multiplicados pela exposição.
 **Não há depth buffer** (ver "Estrelas próximas").
 
-### Kernel (PSF) — conserva energia sempre
+### Perfil das estrelas — dois instrumentos físicos, energia conservada
 
-Dois kernels, trocados por quadro (`FrameParams.kernel`, tecla K). Fórmulas exatas e desvios
-documentados em `crates/sv-render/shaders/common.glsl`.
+Unidades: energia HDR com o branco da tela = 1 (o nível de saturação foi absorvido na exposição).
+O alvo é um sensor linear: soma a luz e a composição corta em branco por canal. Dois instrumentos
+(`FrameParams.instrument`, tecla I), ambos PSFs físicas normalizadas (∫ = 1 por canal):
+**Telescópio** (padrão: abertura com aranha de 4 braços, núcleo de Airy, 4 picos tipo Hubble e
+halo) e **Olho** (corona ciliar: estrias radiais finas + anel lenticular colorido, asas ~1/θ² a
+1/θ³; Simpson 1953, Spencer 1995, Ritschel 2009). Fórmulas e desvios em
+`crates/sv-render/shaders/{common,psf,fx}.glsl`, `src/psf.rs` e `src/eye.rs`.
 
-* **Compact (padrão, pedido do dono):** a estrela ocupa o mínimo de pixels possível e só usa os
-  vizinhos quando os que já ocupa chegam ao branco. Por canal c, com S = nível de saturação:
-  lado `s_c = max(1, sqrt(E_c/S))`, densidade `E_c/s_c² ≤ S`; cobertura por ÁREA exata de um
-  quadrado (separável; com s = 1 é exatamente o splat bilinear 2×2) que vira disco
-  (R² = s²/π − 1/12, borda por cobertura de meio-plano) entre s = 2 e 4 px. Cada canal enche
-  separadamente, como um sensor: estrela muito brilhante = miolo branco com borda colorida
-  (larga em cores extremas — aceito pelo dono no modo câmera). E/S = 60 ocupa ~69 px visíveis
-  (o modelo antigo, σ alargado, ocupava ~277).
-* **Gaussian (perfil suave):** gaussiana σ² = σ₀² + 1/12 (σ₀ ≈ 0.6 px) truncada e normalizada,
-  com splat bilinear para as sub-visíveis; saturada = platô em S de raio ρc + flanco gaussiano de
-  σ constante (sem névoa).
-* Varyings mínimos: o vertex shader passa só centro + energia (o caso comum, não saturado); o
-  fragment shader recalcula o caso saturado (~1e-4 das estrelas). A geometria sai do maior canal.
+* **Núcleo fraco** (canal mais forte E ≤ E0 = `Tuning::fx_start` = 1, i.e. a estrela não satura
+  nenhum pixel): splat bilinear 2×2 (cobertura por área exata de um quadrado de 1 px) nos pontos;
+  faixa de 1 px com amostragem por área nos rastros. É o regime não saturado da PSF: a luz fora
+  do núcleo ficaria abaixo do visível.
+* **Passe brilhante** (E > E0): pipeline próprio só para o prefixo brilhante de cada chunk (lista
+  compacta feita por um compute shader), que desenha a PSF do instrumento inteira. Entre E0 e
+  4·E0 a PSF é misturada com o núcleo (`psf_beta`) para a transição não pular. Sem limite de
+  brilho: o miolo passa do branco e corta, como num sensor real.
 * A distância ao centro usa `gl_FragCoord.xy − centro` (centro flat), não `gl_PointCoord`.
+* **Picos do telescópio** (Babinet): textura = PSF da pupila *sem* as hastes ⊗ pixel ⊗ detector
+  (σ 0.4 px); os 4 picos são linhas analíticas desde o centro com a fração área das hastes / área
+  da pupila (~2%). Ao longo: média espectral de sinc² da largura da haste, com **contas coloridas
+  ao longo do comprimento** (período λ/w ≈ 100 λ/D) que se apagam com a distância; transversal:
+  perfil da haste partida pela obstrução, médio no canal e borrado, liso (envoltória monótona).
+  Asas ρ⁻³ contínuas com a borda da textura.
+* **Sem degraus no corte**: as partes radiais (textura, asas, halo do telescópio; ofuscamento do
+  olho) desvanecem com smoothstep até o raio onde caem abaixo do corte, com a energia do
+  desvanecimento na soma exata — o degrau do tamanho do corte aparecia como um disco fraco em volta
+  da estrela.
+* **Agulhas do olho**: cunhas finas (abertura 0.02 rad) com perfil 1/θ² que vira 1/θ³ além de ~1.5×
+  o raio do anel lenticular e chega a zero na ponta; normalizadas a partir do centro (o começo dentro
+  do núcleo/disco vai para o núcleo), então um disco resolvido não concentra a energia das agulhas.
+  64 agulhas de pesos aleatórios; anel lenticular fraco (0.6%).
+* **Medidor de luminância** (`RenderStats::meter`, `LumMeter`): histograma de log2(Y) do alvo HDR
+  com peso central, 1 amostra a cada 4 px, lido sem esperar a GPU (alguns quadros atrás), para a
+  exposição automática do app. A exposição só entra no desenho: mudar `exposure_scale` não
+  reconstrói nenhum mapa do céu.
 
-Requisito de teste (selftest do sv-render, ~30 mil casos nos dois kernels): somando o alvo HDR, a
-energia de cada canal de uma estrela isolada bate com `E` com erro ≤ 2% e o centróide com erro
-≤ 0.05 px, para qualquer posição sub-pixel, brilho e rastro; nenhum pixel passa de S.
+Requisito de teste (selftest do sv-render, ~11 mil casos): somando o alvo HDR, a energia de cada
+canal de uma estrela isolada bate com `E` com erro ≤ 2% e o centróide com erro ≤ 0.05 px, para
+qualquer posição sub-pixel, brilho, rastro e instrumento; a PSF do telescópio integra 1 por canal
+e os picos saem no ângulo pedido.
+
 ### Três caminhos de rasterização
 
 * **Pontos** (`POINT_LIST`, `gl_PointSize`): 1 vértice por estrela. Caminho padrão; quase todas as
-  estrelas têm 2 a ~8 px de lado.
+  estrelas são o splat 2×2 (lado do ponto 2 a 3 px).
 * **Pontos-com-rastro**: 1 vértice, quadrado cobrindo um rastro curto (≤ ~12 px) de motion blur.
-* **Quads** instanciados (strip de 4 vértices): estrelas grandes (lado > 32 px) e rastros longos.
+* **Quads** instanciados (strip de 4 vértices): rastros longos. Estrelas acima de E0 vão para o
+  passe brilhante (quads da PSF do instrumento).
 * A classificação por estrela é a mesma função GLSL em todos os vertex shaders: cada um descarta
   o que é do outro. O roteamento por draw é feito na CPU a partir de um limite superior do rastro.
 * Todas as estrelas vivem num único buffer grande na GPU (sub-alocado em unidades de estrela).
@@ -78,7 +99,8 @@ energia de cada canal de uma estrela isolada bate com `E` com erro ≤ 2% e o ce
   (multi-draw, dados por draw num SSBO indexado por `gl_DrawID`) — uma chamada por pipeline.
   * `count`: as estrelas do chunk vêm ordenadas por luminosidade decrescente; o app corta o
     prefixo que pode passar de `e_min` na distância mínima do chunk (culling de brilho na CPU).
-  * `bright_count`: prefixo que pode virar quad grande. `min_dist`: limita o rastro do draw.
+  * `bright_count`: prefixo que pode passar de E0 (vai para o passe brilhante). `min_dist`:
+    limita o rastro do draw.
 * Culling de frustum por chunk (esfera envolvente, com margem para o maior sprite) na CPU.
 
 Medido na RTX 3060 em 2560×1440: ~650 M estrelas/s em pontos com alvo RGBA32F (5 M visíveis em
@@ -88,9 +110,8 @@ inteiro de 16 bits com arredondamento estocástico é a próxima otimização a 
 ### Motion blur (opcional)
 
 Obturador de 180°: cada estrela vira o segmento entre a posição projetada na abertura (câmera em
-t−dt/2) e no fechamento (t). Compact: faixa/cápsula de largura `w ≥ 1` com `w(L + w) = E/S`
-(enche o mínimo de pixels ao longo do rastro). Gaussian: gaussiana da distância ao segmento.
-A energia se conserva e só se espalha — não conflita com nada.
+t−dt/2) e no fechamento (t). Núcleo: faixa de 1 px de largura ao longo do segmento; passe
+brilhante: a PSF arrastada ao longo dele. A energia se conserva e só se espalha.
 ### Estrelas próximas (discos) — sem depth buffer
 
 A CPU guarda posições f64. A posição f32 relativa ao centro do chunk tem erro ~`half·1.2e-7`,
@@ -106,10 +127,10 @@ desenhada DEPOIS dos chunks, um quad por estrela com blend pré-multiplicado
 
 ### Composição
 
-Triângulo de tela cheia: tonemap (clip por canal, como sensor real, ou preservação de matiz),
-OETF sRGB exata e dithering triangular de ±1 LSB antes de quantizar no swapchain UNORM de 8 bits.
-O dithering faz estrelas abaixo de 1/255 contribuírem estatisticamente e elimina banding. egui é
-desenhado por cima neste passe.
+Triângulo de tela cheia: sensor linear com corte em branco por canal, OETF sRGB exata e
+dithering triangular de ±1 LSB antes de quantizar no swapchain UNORM de 8 bits. O dithering faz
+estrelas abaixo de 1/255 contribuírem estatisticamente e elimina banding. egui é desenhado por
+cima neste passe.
 
 ## Galáxia procedural + catálogo
 
@@ -132,6 +153,10 @@ desenhado por cima neste passe.
   vista do Sol seria mais brilhante que a completeza do catálogo (≈ 7.5) são descartadas.
 * Orçamento: se a seleção passar de `max_stars`, usa-se um `m_lim` efetivo menor (o mesmo valor
   vai para o corte por estrela e para a luz não resolvida, integrada na GPU num cubemap; tecla U).
+  Com campo estreito o texel do cubemap cobre dezenas de pixels: um mapa de detalhe alinhado à
+  vista (texel ~1 px, 20% de margem, prévias com texel 4 e 2 px antes) é montado no mesmo orçamento e
+  usado onde cobre a tela (`sv-render/src/sky.rs`). Ambos guardam radiância, então o brilho
+  difuso por pixel não depende do FOV.
 * Poeira: extinção (mag/pc em V) em forma fechada com espelho GLSL, calibrada contra a extinção
   observada (plano local ~0.8 mag/kpc, polos 0.05–0.1, Baade 1.8, centro ~29; nuvens escuras
   próximas: Fenda de Áquila, Cisne, Ofiúco, Saco de Carvão). Luz não resolvida: tabelas de luz
@@ -147,19 +172,10 @@ desenhado por cima neste passe.
 * Poeira no render: profundidade óptica em textura 3D centrada na câmera (direção ×
   log-distância) calculada em compute; estrelas consultam no vertex shader (extinção +
   avermelhamento), o raymarch usa o mesmo campo. Toggle já existe em `ViewSettings`.
-* Estrelas muito brilhantes (pedido do dono): dois controles ortogonais, num pipeline próprio só
-  para o prefixo brilhante de cada chunk (custo ∝ dezenas/centenas de estrelas):
-  * PSF do instrumento — para onde vai a luz que excede a saturação: `Compacto` (enchimento do
-    sensor), `Telescópio` (4 picos tipo Hubble; padrão do modo câmera) e `Olho` (corona ciliar:
-    muitas estrias radiais finas, + halo lenticular colorido, com asas ~1/θ² a 1/θ³; Simpson 1953,
-    Spencer 1995, Ritschel 2009). Os três conservam energia: o miolo fica limitado e o excesso
-    vai para estruturas longas e finas em vez de um disco gigante.
-  * Compressão — `Fiel` (energia física) ou `Comprimida`: acima de um joelho E_k a energia
-    desenhada vira E_k·(1 + ln(E/E_k)) (ajustável), abandonando o fluxo real em troca de tamanho
-    contido; o HUD indica quando está ativa.
 * Decidido pelo dono: zoom como câmera (abertura relativa constante). `m_white` vale para o campo de 60°; o app usa m_white_eff = m_white + 5·log10(tan 30° / tan(fov/2)), então fechar o campo deixa as estrelas mais brilhantes e mantém o brilho difuso por pixel; a PSF é fixa em pixels.
-* Decidido pelo dono: modo CÂMERA é o padrão (sensor físico; saturação por canal, inclusive o anel
-  colorido largo em estrelas de cor extrema). O modo "olho calibrado 1:1" vem depois.
+* Decidido pelo dono: só os dois instrumentos físicos (telescópio e olho), sensor linear com corte
+  em branco por canal; sem perfis alternativos nem compressão de brilho. O modo "olho
+  calibrado 1:1" vem depois.
 * Modo "olho calibrado 1:1": FOV = ângulo real do monitor na vista do usuário, exposição travada
   por luminância do monitor (nits), passo de pixel e distância de visão; precisa dos dados do
   monitor do dono.

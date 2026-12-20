@@ -107,6 +107,56 @@ fn section_model(g: &Galaxy) {
     println!("  TOTAL       N = {nstars:.3e}  massa estelar = {mass:.3e} M☉");
     let lum: f64 = (0..N_POP).map(|p| integ[p] * g.population(p).mean_lum_v).sum();
     println!("  luminosidade V total = {:.3e} L☉V  (M_V = {:.2})", lum, 4.83 - 2.5 * lum.log10());
+    // densidade de superfície no Sol por população (estrelas/pc² em coluna) e fator dos braços
+    let s = m.disk_surface(SUN_POS.x, SUN_POS.y);
+    println!(
+        "  Σ no Sol (estrelas/pc², coluna 2h·S): jovem {:.4} interm {:.3} velha {:.3} espessa {:.3} | S/n_disk: {:.3} {:.3} {:.3}",
+        2.0 * s[0] * model::DISK_HZ[0], 2.0 * s[1] * model::DISK_HZ[1], 2.0 * s[2] * model::DISK_HZ[2], 2.0 * s[3] * model::DISK_HZ[3],
+        s[0] / m.n_disk[0], s[1] / m.n_disk[1], s[2] / m.n_disk[2]
+    );
+    // braços: máximos locais do perfil jovem ao longo de raios de azimute β (Reid: 0 = Sol)
+    for beta in [0.0f64, 45.0, 90.0, 180.0, 270.0] {
+        let phi = std::f64::consts::PI - beta.to_radians();
+        let prof: Vec<(f64, f64)> = (0..=400).map(|i| {
+            let r = 2000.0 + i as f64 * 40.0;
+            (r, m.spiral(r * phi.cos(), r * phi.sin(), r)[0])
+        }).collect();
+        let peaks: Vec<String> = (1..prof.len() - 1)
+            .filter(|&i| prof[i].1 > prof[i - 1].1 && prof[i].1 >= prof[i + 1].1 && prof[i].1 > 0.05)
+            .map(|i| format!("{:.2}({:.2})", prof[i].0 / 1000.0, prof[i].1))
+            .collect();
+        println!("  braços (jovens) em β = {beta:>3}°: picos R kpc (S) {}", peaks.join(" "));
+    }
+    // contraste dos braços: fator de densidade de superfície relativo à média do anel, em R
+    for r in [4000.0, 6000.0, 8178.0, 10000.0, 12000.0] {
+        let n = 2048;
+        let v: Vec<[f64; 3]> = (0..n)
+            .map(|j| {
+                let phi = (j as f64 + 0.5) / n as f64 * std::f64::consts::TAU;
+                let s = m.disk_surface(r * phi.cos(), r * phi.sin());
+                [s[0], s[1], s[2]]
+            })
+            .collect();
+        let txt: Vec<String> = (0..3)
+            .map(|p| {
+                let mean = v.iter().map(|s| s[p]).sum::<f64>() / n as f64;
+                let mut f: Vec<f64> = v.iter().map(|s| s[p] / mean).collect();
+                f.sort_by(|a, b| a.total_cmp(b));
+                format!("{} p10 {:.2} p50 {:.2} p90 {:.2} máx {:.2}", ["jovem", "interm", "velha"][p], f[n / 10], f[n / 2], f[n * 9 / 10], f[n - 1])
+            })
+            .collect();
+        println!("  contraste em R = {:.1} kpc (Σ/média do anel): {}", r / 1000.0, txt.join(" | "));
+    }
+    if std::env::var("SV_DEBUG_BAADE").is_ok() {
+        for i in 0..=24 {
+            let d = i as f64 * 100.0;
+            let p = SUN_POS + gal_dir(1.0, -3.9) * d;
+            let (a, h) = m.dust_plane(p.x, p.y);
+            let nf = (model::DUST_NOISE_S * model::dust_noise(p)).exp() / model::DUST_NOISE_NORM;
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            println!("    baade d {d:>5.0} R {:.2} z {:>6.1} plano {:.2e} h {:.0} suave {:.2e} ruído {:.2} S_d {:.3} S̄ {:.3}", r / 1000.0, p.z, a, h, m.dust_smooth(p), nf, m.spiral(p.x, p.y, r)[3], m.arm_mean_at(r)[3]);
+        }
+    }
     // poeira
     let p0 = DVec3::new(SUN_POS.x, SUN_POS.y, 0.0);
     println!("poeira: A_V/kpc no plano junto ao Sol (suave) = {:.3}", 1000.0 * m.dust_smooth(p0));
@@ -679,8 +729,49 @@ fn section_maps(g: &Galaxy) {
     render_map(g, "edgeon.png", w, h, 5, |p| ((p.y + r) / (2.0 * r) * w as f64, (zr - p.z) / (2.0 * zr) * h as f64), 6.0e-4, false);
 }
 
+/// Imprime o bloco de constantes dos braços para `glsl/galaxy_model.glsl` (seção `glsl`, só quando
+/// pedida explicitamente).
+fn section_glsl() {
+    use sv_galaxy::model::*;
+    let m = model();
+    let f = |v: f64| format!("{v:?}");
+    let arr = |name: &str, get: &dyn Fn(&ArmW, usize) -> f64| {
+        let vals: Vec<String> = (0..N_WIND).map(|k| f(get(&m.arms[WIND_ARM[k]], k))).collect();
+        println!("const float {name}[GM_N_WIND] = float[GM_N_WIND]({});", vals.join(", "));
+    };
+    println!("const int GM_N_WIND = {N_WIND};");
+    arr("GM_WIND_B_MIN", &|a, _| a.b_min);
+    arr("GM_WIND_B_MAX", &|a, _| a.b_max);
+    arr("GM_WIND_TAU_OUT", &|a, _| a.tau_out);
+    arr("GM_WIND_TAU_IN", &|a, _| a.tau_in);
+    arr("GM_WIND_B_K", &|a, _| a.b_k);
+    arr("GM_WIND_LN_RK", &|a, _| a.ln_rk);
+    arr("GM_WIND_T_LO", &|a, _| a.t_lo);
+    arr("GM_WIND_T_HI", &|a, _| a.t_hi);
+    arr("GM_WIND_B_LO2", &|a, _| a.b_lo2);
+    arr("GM_WIND_DT_LO2", &|a, _| a.dt_lo2);
+    arr("GM_WIND_B_LO3", &|a, _| a.b_lo3);
+    arr("GM_WIND_DT_LO3", &|a, _| a.dt_lo3);
+    arr("GM_WIND_B_HI2", &|a, _| a.b_hi2);
+    arr("GM_WIND_DT_HI2", &|a, _| a.dt_hi2);
+    arr("GM_WIND_PH", &|a, _| a.ph);
+    arr("GM_WIND_OFS", &|_, k| WIND_OFS[k]);
+    let w: Vec<String> = (0..N_WIND).map(|k| {
+        let a = &m.arms[WIND_ARM[k]];
+        format!("vec4({}, {}, {}, {})", f(a.w[0]), f(a.w[1]), f(a.w[2]), f(a.w[3]))
+    }).collect();
+    println!("const vec4 GM_WIND_W[GM_N_WIND] = vec4[GM_N_WIND]({});", w.join(", "));
+    println!("const int GM_ARM_MEAN_N = {ARM_MEAN_N};");
+    let mean: Vec<String> = m.arm_mean.iter().map(|a| format!("vec4({}, {}, {}, {})", f(a[0]), f(a[1]), f(a[2]), f(a[3]))).collect();
+    println!("const vec4 GM_ARM_MEAN[GM_ARM_MEAN_N] = vec4[GM_ARM_MEAN_N]({});", mean.join(", "));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "glsl") {
+        section_glsl();
+        return;
+    }
     let want = |s: &str| args.is_empty() || args.iter().any(|a| a == s);
     let t = Instant::now();
     let g = Galaxy::new(vec![], f64::NEG_INFINITY);

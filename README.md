@@ -15,6 +15,10 @@ cargo run --release -- --help
 
 ## Controles
 
+Abre em tela cheia (sem borda); `--windowed` (com `--res LxA`) abre em janela. A tela fica limpa:
+velocidade-destino embaixo no centro, fps/CPU no canto superior direito, o filtro de estrelas no
+superior esquerdo e, com uma estrela selecionada, a ficha dela à direita.
+
 | Entrada | Ação |
 |---|---|
 | W/S, A/D, R/F | frente/trás, esquerda/direita, cima/baixo |
@@ -23,15 +27,26 @@ cargo run --release -- --help
 | roda do mouse | velocidade (×1.5 por passo) |
 | Shift / Espaço / X | ×10 / frear / parar |
 | V | velocidade automática (proporcional à distância da estrela mais próxima) |
-| `[` `]` `\` | exposição −/+ 0.25 mag / padrão |
-| clique | selecionar estrela |
+| `[` `]` `\` | exposição −/+ 0.25 mag / padrão (com a exposição automática: compensação) |
+| clique | selecionar estrela (abre a ficha; × ou Backspace fecha) |
 | G / C / Backspace | voar até a selecionada (ou a mais próxima) / centralizar / desmarcar |
 | H | voltar para perto do Sol |
-| M / T / B / K | motion blur / tonemap / balanço de branco (Sol branco ↔ D65) / perfil compacto ↔ suave |
+| M / B | motion blur / cor vista do espaço ⇄ cor vista da Terra |
 | P / U | poeira (extinção e avermelhamento) / luz não resolvida (estrelas fracas como brilho difuso) |
-| I / L | instrumento (telescópio com 4 picos → olho → compacto) / limitar o brilho das estrelas muito brilhantes |
-| N | filtro de estrelas: todas → catálogo HYG → Bayer/Flamsteed ou nome → só com nome próprio (também `--filter todas\|catalogo\|bayer\|nome`) |
-| F1 / F11 / F12 / Esc | HUD / tela cheia / screenshot em `screenshots/` / sair |
+| I | instrumento: Hubble fiel (4 picos) ⇄ olho fiel; também `--instrument telescopio\|olho` |
+| N | quais estrelas aparecem: todas → catálogo HYG → Bayer/Flamsteed ou nome → só com nome próprio (também `--filter todas\|catalogo\|bayer\|nome`) |
+| Esc | menu de configurações (pausa a navegação; tem o botão Sair) |
+| F1 / F2 / F3 | ajuda / esconder toda a interface / painel técnico (m_lim, blocos, tempos de GPU) |
+| F11 / F12 | tela cheia / screenshot em `screenshots/` |
+
+Configurações (Esc) ficam em `%APPDATA%\spaceviewer\settings.txt` (`chave = valor`; apague para voltar
+aos padrões). Opções da linha de comando valem só para aquela execução; `--hidden`/`--screenshot`/`--bench`
+não leem nem gravam o arquivo. Padrões: tela cheia, motion blur ligado, cor vista do espaço, exposição
+manual (m 3). A exposição automática (`--auto-exposure`) adapta-se à luz para onde se olha, entre um
+limite mais escuro e um mais claro, com tempos diferentes para clarear e escurecer.
+
+Capturas da interface: `--screenshot f.png` aceita `--select Sirius [--approach 0.05]`, `--open-settings`,
+`--show-help` e `--debug-overlay`.
 
 ## Testes e medições
 

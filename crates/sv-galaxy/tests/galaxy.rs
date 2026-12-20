@@ -639,9 +639,22 @@ fn selection_budget_reduces_m_lim() {
 fn dust_normalisation_and_integral() {
     let m = model::model();
     let plane = DVec3::new(SUN_POS.x, SUN_POS.y, 0.0);
-    assert!((m.dust_plane(plane.x, plane.y).0 - model::DUST_AV_SUN).abs() < 1e-12);
+    // DUST_AV_SUN é a média azimutal no plano em R0 (o fator dos braços tem média 1 no anel, a
+    // menos da interpolação linear da tabela S̄(R))
+    let nphi = 4096;
+    let ring: f64 = (0..nphi)
+        .map(|j| {
+            let phi = (j as f64 + 0.5) / nphi as f64 * std::f64::consts::TAU;
+            m.dust_plane(model::R0 * phi.cos(), model::R0 * phi.sin()).0
+        })
+        .sum::<f64>()
+        / nphi as f64;
+    assert!((ring / model::DUST_AV_SUN - 1.0).abs() < 0.01, "média no anel do Sol {ring:e}");
+    // o Sol fica num interbraço: menos poeira que a média, mas não muito
+    let sun = m.dust_plane(plane.x, plane.y).0;
+    assert!((0.8..1.0).contains(&(sun / model::DUST_AV_SUN)), "poeira no Sol {sun:e}");
     // as nuvens próximas (a ≥ 140 pc, σ de profundidade ≤ 100 pc) quase não chegam ao Sol
-    assert!((m.dust_smooth(plane) / model::DUST_AV_SUN - 1.0).abs() < 1e-6);
+    assert!((m.dust_smooth(plane) / sun - 1.0).abs() < 1e-6);
     // o fator de ruído tem média 1
     let mut rng = Rng::new(99);
     let n = 300_000;
@@ -674,14 +687,33 @@ fn dust_normalisation_and_integral() {
 
 // ------------------------------------------------------------------------------------ GLSL
 
-/// `const float GM_NOME = valor;` do espelho GLSL.
+/// `const float GM_NOME = valor;` do espelho GLSL, e as tabelas de nível superior
+/// `const float GM_NOME[N] = float[N](a, b, …);` (→ GM_NOME_i) e
+/// `const vec4 GM_NOME[N] = vec4[N](vec4(a, b, c, d), …);` (→ GM_NOME_i_k).
 fn glsl_constants() -> HashMap<String, f64> {
     let mut map = HashMap::new();
     for line in GALAXY_MODEL_GLSL.lines() {
-        if let Some(rest) = line.trim().strip_prefix("const float ") {
-            let (name, value) = rest.split_once('=').expect("constante sem valor");
-            let value = value.trim().trim_end_matches(';').trim();
-            map.insert(name.trim().to_string(), value.parse::<f64>().unwrap_or_else(|_| panic!("valor inválido: {line}")));
+        let (rest, width) = match (line.strip_prefix("const float "), line.strip_prefix("const vec4 ")) {
+            (Some(r), _) => (r, 1),
+            (_, Some(r)) => (r, 4),
+            _ => continue,
+        };
+        let (name, value) = rest.split_once('=').expect("constante sem valor");
+        let value = value.trim().trim_end_matches(';').trim();
+        let parse = |v: &str| v.trim().parse::<f64>().unwrap_or_else(|_| panic!("valor inválido «{v}»: {line}"));
+        match name.split_once('[') {
+            None => {
+                assert_eq!(width, 1, "vec4 escalar não suportado: {line}");
+                map.insert(name.trim().to_string(), parse(value));
+            }
+            Some((base, _)) => {
+                let inner = &value[value.find('(').expect("tabela sem parênteses") + 1..value.len() - 1];
+                let nums: Vec<f64> = inner.replace("vec4(", "").replace(')', "").split(',').map(parse).collect();
+                for (i, v) in nums.iter().enumerate() {
+                    let key = if width == 1 { format!("{}_{i}", base.trim()) } else { format!("{}_{}_{}", base.trim(), i / 4, i % 4) };
+                    map.insert(key, *v);
+                }
+            }
         }
     }
     map
@@ -695,20 +727,16 @@ fn rust_constants() -> Vec<(String, f64)> {
         ("GM_THIN_RD".into(), THIN_RD),
         ("GM_THICK_RD".into(), THICK_RD),
         ("GM_R_HOLE".into(), R_HOLE),
-        ("GM_ARM_INV_TAN_PITCH".into(), ARM_INV_TAN_PITCH),
-        ("GM_ARM_PHI0".into(), ARM_PHI0),
-        ("GM_ARM_R_IN0".into(), ARM_R_IN0),
-        ("GM_ARM_R_IN1".into(), ARM_R_IN1),
-        ("GM_ARM_R_OUT0".into(), ARM_R_OUT0),
-        ("GM_ARM_R_OUT1".into(), ARM_R_OUT1),
-        ("GM_LOCAL_ARM_R".into(), LOCAL_ARM_R),
-        ("GM_LOCAL_ARM_INV_TAN".into(), LOCAL_ARM_INV_TAN),
-        ("GM_LOCAL_ARM_SIN".into(), LOCAL_ARM_SIN),
-        ("GM_LOCAL_ARM_W".into(), LOCAL_ARM_W),
-        ("GM_LOCAL_ARM_PHI_C".into(), LOCAL_ARM_PHI_C),
-        ("GM_LOCAL_ARM_PHI_SIG".into(), LOCAL_ARM_PHI_SIG),
-        ("GM_BULGE_X0".into(), BULGE_X0),
-        ("GM_BULGE_Y0".into(), BULGE_Y0),
+        ("GM_ARM_MEAN_DR".into(), ARM_MEAN_DR),
+        ("GM_ARM_WIDTH_VAR".into(), ARM_WIDTH_VAR),
+        ("GM_FEATHER_K".into(), FEATHER_K),
+        ("GM_FEATHER_DT".into(), FEATHER_DT),
+        ("GM_FEATHER_AMP".into(), FEATHER_AMP),
+        ("GM_FEATHER_REACH".into(), FEATHER_REACH),
+        ("GM_DUST_LANE_OFS".into(), DUST_LANE_OFS),
+        ("GM_DUST_LANE_W".into(), DUST_LANE_W),
+        ("GM_LONG_BAR_INV_MEAN".into(), LONG_BAR_INV_MEAN),
+        ("GM_BULGE_X0".into(), BULGE_X0),        ("GM_BULGE_Y0".into(), BULGE_Y0),
         ("GM_BULGE_Z0".into(), BULGE_Z0),
         ("GM_BAR_COS".into(), BAR_COS),
         ("GM_BAR_SIN".into(), BAR_SIN),
@@ -722,8 +750,6 @@ fn rust_constants() -> Vec<(String, f64)> {
         ("GM_DUST_HOLE".into(), DUST_HOLE),
         ("GM_DUST_R_HOLE".into(), DUST_R_HOLE),
         ("GM_DUST_ARM_AMP".into(), DUST_ARM_AMP),
-        ("GM_DUST_ARM_DPSI".into(), DUST_ARM_DPSI),
-        ("GM_DUST_LOCAL_AMP".into(), DUST_LOCAL_AMP),
         ("GM_DUST_NOISE_SCALE".into(), DUST_NOISE_SCALE),
         ("GM_DUST_NOISE_ZSTRETCH".into(), DUST_NOISE_ZSTRETCH),
         ("GM_DUST_NOISE_LACUN".into(), DUST_NOISE_LACUN),
@@ -732,9 +758,6 @@ fn rust_constants() -> Vec<(String, f64)> {
         ("GM_DUST_NOISE_WIND".into(), DUST_NOISE_WIND),
         ("GM_DUST_NOISE_WIND_R".into(), DUST_NOISE_WIND_R),
         ("GM_DUST_NOISE_AMP".into(), DUST_NOISE_AMP),
-        ("GM_DUST_ARM_WOB_0".into(), DUST_ARM_WOB[0]),
-        ("GM_DUST_ARM_WOB_1".into(), DUST_ARM_WOB[1]),
-        ("GM_DUST_ARM_FRAG".into(), DUST_ARM_FRAG),
         ("GM_DUST_NOISE_S".into(), DUST_NOISE_S),
         ("GM_DUST_NOISE_NORM".into(), DUST_NOISE_NORM),
         ("GM_N_BULGE".into(), m.n_bulge),
@@ -772,8 +795,32 @@ fn rust_constants() -> Vec<(String, f64)> {
         v.push((format!("GM_DUST_NOISE_OFS_{i}"), DUST_NOISE_OFS[i]));
         v.push((format!("GM_THIN_HOLE_{i}"), THIN_HOLE[i]));
         v.push((format!("GM_ARM_AMP_{i}"), ARM_AMP[i]));
-        v.push((format!("GM_ARM_INV_MEAN_{i}"), ARM_INV_MEAN[i]));
-        v.push((format!("GM_LOCAL_ARM_AMP_{i}"), LOCAL_ARM_AMP[i]));
+        v.push((format!("GM_ARM_DEPLETE_{i}"), ARM_DEPLETE[i]));
+        v.push((format!("GM_LONG_BAR_AMP_{i}"), LONG_BAR_AMP[i]));
+    }
+    for i in 0..2 {
+        v.push((format!("GM_ARM_WOB_{i}"), ARM_WOB[i]));
+        v.push((format!("GM_ARM_MOD_{i}"), ARM_MOD[i]));
+        v.push((format!("GM_ARM_R_CUT_{i}"), ARM_R_CUT[i]));
+    }
+    for i in 0..4 {
+        v.push((format!("GM_ARM_FLOOR_{i}"), ARM_FLOOR[i]));
+        v.push((format!("GM_LONG_BAR_R_{i}"), LONG_BAR_R[i]));
+    }
+    // tabelas por volta de braço e médias por anel
+    for k in 0..N_WIND {
+        let a = &m.arms[WIND_ARM[k]];
+        for (n, x) in [("B_MIN", a.b_min), ("B_MAX", a.b_max), ("TAU_OUT", a.tau_out), ("TAU_IN", a.tau_in), ("B_K", a.b_k), ("LN_RK", a.ln_rk), ("T_LO", a.t_lo), ("T_HI", a.t_hi), ("B_LO2", a.b_lo2), ("DT_LO2", a.dt_lo2), ("B_LO3", a.b_lo3), ("DT_LO3", a.dt_lo3), ("B_HI2", a.b_hi2), ("DT_HI2", a.dt_hi2), ("PH", a.ph), ("OFS", WIND_OFS[k])] {
+            v.push((format!("GM_WIND_{n}_{k}"), x));
+        }
+        for c in 0..4 {
+            v.push((format!("GM_WIND_W_{k}_{c}"), a.w[c]));
+        }
+    }
+    for (i, row) in m.arm_mean.iter().enumerate() {
+        for c in 0..4 {
+            v.push((format!("GM_ARM_MEAN_{i}_{c}"), row[c]));
+        }
     }
     v
 }
@@ -797,8 +844,10 @@ fn glsl_constants_match() {
     errors.sort();
     assert!(errors.is_empty(), "galaxy_model.glsl desatualizado; valores corretos:\n{}", errors.join("\n"));
     assert!(GALAXY_MODEL_GLSL.contains("const int GM_N_POP = 6;"));
+    assert!(GALAXY_MODEL_GLSL.contains(&format!("const int GM_N_WIND = {};", model::N_WIND)));
+    assert!(GALAXY_MODEL_GLSL.contains(&format!("const int GM_ARM_MEAN_N = {};", model::ARM_MEAN_N)));
     assert!(GALAXY_MODEL_GLSL.contains(&format!("const int GM_DUST_NOISE_OCT = {};", model::DUST_NOISE_OCT)));
-    for f in ["gm_arm_terms", "gm_disk_surface", "gm_density_disk", "gm_density_bulge", "gm_density_halo", "gm_density", "gm_dust_smooth", "gm_dust_noise", "gm_dust_av_per_pc"] {
+    for f in ["gm_arm_terms", "gm_arm_mean", "gm_disk_surface_arms", "gm_dust_plane_arms", "gm_dust_plane", "gm_disk_surface", "gm_density_disk", "gm_density_bulge", "gm_density_halo", "gm_density", "gm_dust_smooth", "gm_dust_noise", "gm_dust_av_per_pc"] {
         assert!(GALAXY_MODEL_GLSL.contains(&format!("{f}(")), "função {f} ausente do GLSL");
     }
 }
@@ -823,36 +872,91 @@ mod f32_mirror {
             [self.c(&format!("{name}_0")), self.c(&format!("{name}_1")), self.c(&format!("{name}_2"))]
         }
 
-        fn arm_terms(&self, x: f32, y: f32, r: f32, dpsi: f32) -> [f32; 3] {
+        fn ci(&self, name: &str, i: usize) -> f32 {
+            self.c(&format!("{name}_{i}"))
+        }
+
+        /// gm_arm_terms
+        fn arm_terms(&self, x: f32, y: f32, r: f32) -> [f32; 4] {
+            let tau = std::f32::consts::TAU;
             let rr = r.max(1.0);
-            let phi = if r > 1.0 { y.atan2(x) } else { 0.0 };
-            let psi = phi - (rr / self.c("GM_R0")).ln() * self.c("GM_ARM_INV_TAN_PITCH") - self.c("GM_ARM_PHI0") + dpsi;
-            let c = (2.0 * psi).cos();
-            let env = smoothstep(self.c("GM_ARM_R_IN0"), self.c("GM_ARM_R_IN1"), r) * (1.0 - smoothstep(self.c("GM_ARM_R_OUT0"), self.c("GM_ARM_R_OUT1"), r));
-            let pi = self.c("GM_PI");
-            let dphi = if phi > 0.0 { phi - pi } else { phi + pi };
-            let delta = dphi - (rr / self.c("GM_LOCAL_ARM_R")).ln() * self.c("GM_LOCAL_ARM_INV_TAN");
-            let d = rr * delta * self.c("GM_LOCAL_ARM_SIN") / self.c("GM_LOCAL_ARM_W");
-            let a = (dphi - self.c("GM_LOCAL_ARM_PHI_C")) / self.c("GM_LOCAL_ARM_PHI_SIG");
-            [c * c, env, (-0.5 * (d * d + a * a)).exp()]
+            let lnr = rr.ln();
+            let beta0 = self.c("GM_PI") - y.atan2(x);
+            let sig0 = (336.0 + 0.036 * (rr - 8150.0)).max(120.0);
+            let mut s = [0.0f32; 4];
+            for k in 0..sv_galaxy::model::N_WIND {
+                let w = |n: &str| self.c(&format!("GM_WIND_{n}_{k}"));
+                let lo = w("B_MAX") - tau;
+                let v = beta0 - lo;
+                let b = lo + (v - tau * (v / tau).floor()) + w("OFS");
+                let taper = smoothstep(w("B_MIN"), w("B_MIN") + w("TAU_OUT"), b) * (1.0 - smoothstep(w("B_MAX") - w("TAU_IN"), w("B_MAX"), b));
+                let ph = w("PH");
+                let db = b - w("B_K");
+                let ln_arm = w("LN_RK") - w("T_LO") * db.min(0.0) - w("T_HI") * db.max(0.0) - w("DT_LO2") * (b - w("B_LO2")).min(0.0) - w("DT_LO3") * (b - w("B_LO3")).min(0.0) - w("DT_HI2") * (b - w("B_HI2")).max(0.0)
+                    + self.c("GM_ARM_WOB_0") * (2.3 * b + ph).sin()
+                    + self.c("GM_ARM_WOB_1") * (5.9 * b + 1.7 * ph).sin();
+                let u = lnr - ln_arm;
+                let d = rr * u;
+                let sig = sig0 * (1.0 + self.c("GM_ARM_WIDTH_VAR") * (3.7 * b + 2.3 * ph).sin());
+                let x2 = d * d / (2.0 * sig * sig);
+                let e_old = (-0.25 * x2).exp();
+                let e_mid = e_old * e_old;
+                let e_y = e_mid * e_mid;
+                let amod = 1.0 + self.c("GM_ARM_MOD_0") * (1.9 * b + 0.7 * ph).sin() + self.c("GM_ARM_MOD_1") * (4.7 * b + 3.1 * ph).sin();
+                let gap = smoothstep(-0.95, -0.5, (2.7 * b + 1.3 * ph).sin());
+                let chi = self.c("GM_FEATHER_K") * (b + u / self.c("GM_FEATHER_DT")) + 1.5 * (13.0 * b + ph).sin();
+                let c = 0.5 + 0.5 * chi.cos();
+                let c2 = c * c;
+                let c4 = c2 * c2;
+                let fea = c4 * c4 * smoothstep(-0.3, 0.7, (0.21 * chi + 2.0 * ph).sin()) * smoothstep(0.4 * sig, sig, d) * (-d.max(0.0) / (self.c("GM_FEATHER_REACH") * sig)).exp();
+                let tl = (d + self.c("GM_DUST_LANE_OFS") * sig) / (self.c("GM_DUST_LANE_W") * sig);
+                let ed = (-0.5 * tl * tl).exp();
+                let ww = [0, 1, 2, 3].map(|c| self.c(&format!("GM_WIND_W_{k}_{c}")));
+                let fa = self.c("GM_FEATHER_AMP");
+                s[0] += taper * amod * gap * ww[0] * (e_y + fa * fea);
+                s[1] += taper * amod * (0.5 + 0.5 * gap) * ww[1] * e_mid;
+                s[2] += taper * ww[2] * e_old;
+                s[3] += taper * amod * ww[3] * (ed + 0.6 * fa * fea);
+            }
+            let cut = smoothstep(self.c("GM_ARM_R_CUT_0"), self.c("GM_ARM_R_CUT_1"), r);
+            s.map(|v| v * cut)
+        }
+
+        /// gm_arm_mean
+        fn arm_mean(&self, r: f32) -> [f32; 4] {
+            let n = sv_galaxy::model::ARM_MEAN_N;
+            let u = (r * (1.0 / self.c("GM_ARM_MEAN_DR"))).min((n - 1) as f32 - 1e-3);
+            let i = u as usize;
+            let f = u - i as f32;
+            std::array::from_fn(|c| {
+                let a = self.c(&format!("GM_ARM_MEAN_{i}_{c}"));
+                let b = self.c(&format!("GM_ARM_MEAN_{}_{c}", i + 1));
+                a * (1.0 - f) + b * f
+            })
         }
 
         pub fn density(&self, p: [f32; 3]) -> [f32; 6] {
             let [x, y, z] = p;
             let r2 = x * x + y * y;
             let r = r2.sqrt();
-            let t = self.arm_terms(x, y, r, 0.0);
+            let sp = self.arm_terms(x, y, r);
+            let sm = self.arm_mean(r);
             let er = (-(r - self.c("GM_R0")) / self.c("GM_THIN_RD")).exp();
             let hole = (-r2 / (self.c("GM_R_HOLE") * self.c("GM_R_HOLE"))).exp();
-            let c2 = t[0];
-            let shape = [c2 * c2 * c2, c2 * c2, c2];
-            let (amp, inv, loc, nd, th) = (self.c3("GM_ARM_AMP"), self.c3("GM_ARM_INV_MEAN"), self.c3("GM_LOCAL_ARM_AMP"), self.c3("GM_N_DISK"), self.c3("GM_THIN_HOLE"));
+            let cb = (x * self.c("GM_BAR_COS") + y * self.c("GM_BAR_SIN")) / r.max(1.0);
+            let c2 = cb * cb;
+            let c4 = c2 * c2;
+            let c8 = c4 * c4;
+            let bar = smoothstep(self.ci("GM_LONG_BAR_R", 0), self.ci("GM_LONG_BAR_R", 1), r) * (1.0 - smoothstep(self.ci("GM_LONG_BAR_R", 2), self.ci("GM_LONG_BAR_R", 3), r)) * (c8 * c8 * self.c("GM_LONG_BAR_INV_MEAN") - 1.0);
+            let (amp, nd, th) = (self.c3("GM_ARM_AMP"), self.c3("GM_N_DISK"), self.c3("GM_THIN_HOLE"));
             let hz = [self.c("GM_DISK_HZ_0"), self.c("GM_DISK_HZ_1"), self.c("GM_DISK_HZ_2"), self.c("GM_DISK_HZ_3")];
             let mut out = [0.0f32; 6];
             for i in 0..3 {
-                let a = amp[i] * t[1];
-                let f = 1.0 - a + a * shape[i] * inv[i] + loc[i] * t[2];
-                out[i] = nd[i] * er * (1.0 - th[i] * hole) * f * (-z.abs() / hz[i]).exp();
+                let dpl = self.ci("GM_ARM_DEPLETE", i);
+                let den = sm[i].max(self.ci("GM_ARM_FLOOR", i));
+                let dep = dpl + (1.0 - dpl) * sm[i] / den;
+                let f = 1.0 - amp[i] * dep + amp[i] * sp[i] / den;
+                out[i] = nd[i] * er * (1.0 - th[i] * hole) * f * (1.0 + self.ci("GM_LONG_BAR_AMP", i) * bar) * (-z.abs() / hz[i]).exp();
             }
             out[3] = self.c("GM_N_DISK_3") * (-(r - self.c("GM_R0")) / self.c("GM_THICK_RD")).exp() * (-z.abs() / hz[3]).exp();
             let xb = x * self.c("GM_BAR_COS") + y * self.c("GM_BAR_SIN");
@@ -926,14 +1030,9 @@ mod f32_mirror {
             let [x, y, z] = p;
             let r2 = x * x + y * y;
             let r = r2.sqrt();
-            let phi = if r > 1.0 { y.atan2(x) } else { 0.0 };
-            let lx = (r.max(1.0) * (1.0 / self.c("GM_R0"))).ln();
-            let wob = self.c("GM_DUST_ARM_WOB_0") * (3.0 * phi + 9.0 * lx + 0.7).sin() + self.c("GM_DUST_ARM_WOB_1") * (7.0 * phi - 13.0 * lx + 2.1).sin();
-            let frag = 1.0 + self.c("GM_DUST_ARM_FRAG") * (3.0 * phi - 11.0 * lx + 1.3).sin();
-            let t = self.arm_terms(x, y, r, self.c("GM_DUST_ARM_DPSI") + wob);
-            let a = self.c("GM_DUST_ARM_AMP") * t[1] * frag;
-            let c6 = t[0] * t[0] * t[0];
-            let arm = 1.0 - a + a * c6 * self.c("GM_ARM_INV_MEAN_0") + self.c("GM_DUST_LOCAL_AMP") * t[2];
+            let sd = self.arm_terms(x, y, r)[3];
+            let sm = self.arm_mean(r)[3];
+            let arm = 1.0 + self.c("GM_DUST_ARM_AMP") * (sd - sm) / sm.max(self.ci("GM_ARM_FLOOR", 3));
             let hole = 1.0 - self.c("GM_DUST_HOLE") * (-r2 / (self.c("GM_DUST_R_HOLE") * self.c("GM_DUST_R_HOLE"))).exp();
             let disk = self.c("GM_DUST_A0") * (-(r - self.c("GM_R0")) / self.c("GM_DUST_RD")).exp() * hole * arm;
             let nuc = self.c("GM_DUST_NUC_AV") * (-r2 / (self.c("GM_DUST_NUC_R") * self.c("GM_DUST_NUC_R"))).exp();

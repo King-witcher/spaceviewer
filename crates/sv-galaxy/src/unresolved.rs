@@ -267,7 +267,11 @@ impl Galaxy {
             let pm = camera + dir * sm;
             let zb = za + dir.z * ds;
             let eb: [f64; N_DISK] = std::array::from_fn(|p| (-zb.abs() / DISK_HZ[p]).exp());
-            let surf = m.disk_surface(pm.x, pm.y);
+            // braços avaliados uma vez por passo (estrelas e poeira)
+            let r2 = pm.x * pm.x + pm.y * pm.y;
+            let r = r2.sqrt();
+            let (sp, sa) = (m.spiral(pm.x, pm.y, r), m.arm_mean_at(r));
+            let surf = m.disk_surface_arms(pm.x, pm.y, r, &sp, &sa);
             let mut rho = [0.0; N_POP];
             for p in 0..N_DISK {
                 rho[p] = surf[p] * zavg(za, zb, ea[p], eb[p], DISK_HZ[p]);
@@ -277,7 +281,7 @@ impl Galaxy {
             let mut dav = 0.0;
             if dust {
                 // poeira no plano e escala de altura local (com flare) no ponto do passo + nuvens próximas
-                let (a, h) = m.dust_plane(pm.x, pm.y);
+                let (a, h) = m.dust_plane_arms(r2, r, sp[3], sa[3]);
                 dav = (a * zavg(za, zb, (-za.abs() / h).exp(), (-zb.abs() / h).exp(), h) + m.dust_clouds(pm)) * ds;
                 if dav > 1e-5 {
                     dav *= (DUST_NOISE_S * model::dust_noise(pm)).exp() * (1.0 / DUST_NOISE_NORM);

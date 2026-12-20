@@ -12,9 +12,11 @@
 //!   então não há gimbal lock nem polo privilegiado;
 //! * tempos em segundos, velocidades em pc/s, ângulos em radianos.
 
+mod autoexposure;
 mod camera;
 mod controller;
 mod format;
+mod prefs;
 mod settings;
 
 pub use camera::{Camera, HOME_DISTANCE_PC};
@@ -22,7 +24,12 @@ pub use controller::{
     CameraMotion, Controller, NavInput, NavTuning, BOOST_FACTOR, DEFAULT_SPEED, MAX_DT, MAX_SPEED, MIN_SPEED,
     SPEED_NOTCH_FACTOR, WORLD_LIMIT_PC,
 };
-pub use format::{format_distance, format_speed, C_PC_PER_S};
+pub use autoexposure::{
+    meter, AutoExposure, AutoExposureConfig, LumHistogram, MeterTuning, Metering, Quantizer, AE_DEFAULT_MAX, AE_DEFAULT_MIN,
+    AE_DEFAULT_TAU_BRIGHTEN, AE_DEFAULT_TAU_DARKEN, MAG_PER_STOP, METER_BINS,
+};
+pub use format::{format_distance, format_distance_ly, format_speed, C_PC_PER_S};
+pub use prefs::Prefs;
 pub use settings::{
-    Tonemap, ViewSettings, WhiteBalance, DEFAULT_M_WHITE, EXPOSURE_STEP_MAG, M_WHITE_MAX, M_WHITE_MIN,
+    ViewSettings, WhiteBalance, DEFAULT_M_WHITE, EXPOSURE_STEP_MAG, M_WHITE_MAX, M_WHITE_MIN,
 };

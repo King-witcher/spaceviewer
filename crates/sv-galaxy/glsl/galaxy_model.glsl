@@ -23,27 +23,62 @@ const float GM_THIN_HOLE_1 = 0.75;
 const float GM_THIN_HOLE_2 = 0.0;
 const float GM_R_HOLE = 3000.0;
 
-const float GM_ARM_INV_TAN_PITCH = 4.401408450704225;
-const float GM_ARM_PHI0 = 0.6846;
-const float GM_ARM_AMP_0 = 0.93;
+// Braços espirais (model.rs: ARMS/ArmW/spiral): trechos log-espirais de Reid et al. 2019 com
+// extensões, irregularidades determinísticas e normalização pela média azimutal do anel.
+const float GM_ARM_AMP_0 = 0.92;
 const float GM_ARM_AMP_1 = 0.35;
-const float GM_ARM_AMP_2 = 0.12;
-const float GM_ARM_INV_MEAN_0 = 3.2;
-const float GM_ARM_INV_MEAN_1 = 2.6666666666666665;
-const float GM_ARM_INV_MEAN_2 = 2.0;
-const float GM_ARM_R_IN0 = 2800.0;
-const float GM_ARM_R_IN1 = 4300.0;
-const float GM_ARM_R_OUT0 = 14000.0;
-const float GM_ARM_R_OUT1 = 19000.0;
-const float GM_LOCAL_ARM_R = 8400.0;
-const float GM_LOCAL_ARM_INV_TAN = 4.914004914004914;
-const float GM_LOCAL_ARM_SIN = 0.1994;
-const float GM_LOCAL_ARM_W = 320.0;
-const float GM_LOCAL_ARM_PHI_C = -0.05;
-const float GM_LOCAL_ARM_PHI_SIG = 0.33;
-const float GM_LOCAL_ARM_AMP_0 = 1.2;
-const float GM_LOCAL_ARM_AMP_1 = 0.25;
-const float GM_LOCAL_ARM_AMP_2 = 0.05;
+const float GM_ARM_AMP_2 = 0.1;
+const float GM_ARM_FLOOR_0 = 0.03;
+const float GM_ARM_FLOOR_1 = 0.03;
+const float GM_ARM_FLOOR_2 = 0.03;
+const float GM_ARM_FLOOR_3 = 0.03;
+const float GM_ARM_DEPLETE_0 = 1.0;
+const float GM_ARM_DEPLETE_1 = 1.0;
+const float GM_ARM_DEPLETE_2 = 0.0;
+const float GM_ARM_MEAN_DR = 400.0;
+const float GM_ARM_R_CUT_0 = 800.0;
+const float GM_ARM_R_CUT_1 = 1600.0;
+const float GM_ARM_WOB_0 = 0.035;
+const float GM_ARM_WOB_1 = 0.02;
+const float GM_ARM_WIDTH_VAR = 0.25;
+const float GM_ARM_MOD_0 = 0.25;
+const float GM_ARM_MOD_1 = 0.15;
+const float GM_FEATHER_K = 40.0;
+const float GM_FEATHER_DT = 0.6;
+const float GM_FEATHER_AMP = 0.4;
+const float GM_FEATHER_REACH = 1.5;
+const float GM_DUST_LANE_OFS = 0.7;
+const float GM_DUST_LANE_W = 1.0;
+const float GM_LONG_BAR_AMP_0 = 0.0;
+const float GM_LONG_BAR_AMP_1 = 0.4;
+const float GM_LONG_BAR_AMP_2 = 0.6;
+const float GM_LONG_BAR_R_0 = 1000.0;
+const float GM_LONG_BAR_R_1 = 2200.0;
+const float GM_LONG_BAR_R_2 = 4300.0;
+const float GM_LONG_BAR_R_3 = 5400.0;
+const float GM_LONG_BAR_INV_MEAN = 5.092152292152292e0;
+// Por volta de braço (rad, ln pc; ArmW em model.rs; a volta 4 é a 2ª do Norma–Externo, β − 2π).
+// Gerado por `cargo run --release -p sv-galaxy --example diagnostics -- glsl`.
+const int GM_N_WIND = 6;
+const float GM_WIND_B_MIN[GM_N_WIND] = float[GM_N_WIND](-4.363323129985824, -2.181661564992912, -2.443460952792061, -7.155849933176751, -7.155849933176751, -0.6108652381980153);
+const float GM_WIND_B_MAX[GM_N_WIND] = float[GM_N_WIND](1.9198621771937625, 4.014257279586958, 3.7524578917878086, 1.0471975511965976, 1.0471975511965976, 0.9599310885968813);
+const float GM_WIND_TAU_OUT[GM_N_WIND] = float[GM_N_WIND](1.0471975511965976, 0.8726646259971648, 0.8726646259971648, 0.8726646259971648, 0.8726646259971648, 0.4363323129985824);
+const float GM_WIND_TAU_IN[GM_N_WIND] = float[GM_N_WIND](0.2617993877991494, 0.2617993877991494, 0.2617993877991494, 0.17453292519943295, 0.17453292519943295, 0.4363323129985824);
+const float GM_WIND_B_K[GM_N_WIND] = float[GM_N_WIND](0.4014257279586958, 0.4188790204786391, 0.6981317007977318, 0.3141592653589793, 0.3141592653589793, 0.15707963267948966);
+const float GM_WIND_LN_RK[GM_N_WIND] = float[GM_N_WIND](8.502458915478245, 8.70958898561854, 9.093859769993305, 8.406333739703788, 8.406333739703788, 9.022609561204703);
+const float GM_WIND_T_LO[GM_N_WIND] = float[GM_N_WIND](0.25118263847885025, 0.3076401696598983, 0.18173080006571574, -0.017455064928217585, -0.017455064928217585, 0.20163536937154192);
+const float GM_WIND_T_HI[GM_N_WIND] = float[GM_N_WIND](0.21438142424973086, 0.017455064928217585, 0.15302150298122655, 0.354118572530698, 0.354118572530698, 0.20163536937154192);
+const float GM_WIND_B_LO2[GM_N_WIND] = float[GM_N_WIND](-174.53292519943295, -174.53292519943295, -174.53292519943295, 0.08726646259971647, 0.08726646259971647, -174.53292519943295);
+const float GM_WIND_DT_LO2[GM_N_WIND] = float[GM_N_WIND](0.0, 0.0, 0.0, 0.18479767400963715, 0.18479767400963715, 0.0);
+const float GM_WIND_B_LO3[GM_N_WIND] = float[GM_N_WIND](-174.53292519943295, -174.53292519943295, -174.53292519943295, -5.969026041820607, -5.969026041820607, -174.53292519943295);
+const float GM_WIND_DT_LO3[GM_N_WIND] = float[GM_N_WIND](0.0, 0.0, 0.0, -0.11493482979837835, -0.11493482979837835, 0.0);
+const float GM_WIND_B_HI2[GM_N_WIND] = float[GM_N_WIND](174.53292519943295, 1.6929693744344996, 2.007128639793479, 174.53292519943295, 174.53292519943295, 174.53292519943295);
+const float GM_WIND_DT_HI2[GM_N_WIND] = float[GM_N_WIND](0.0, 0.13199593642091023, 0.07784668814433657, 0.0, 0.0, 0.0);
+const float GM_WIND_PH[GM_N_WIND] = float[GM_N_WIND](0.0, 1.7, 3.1, 4.6, 4.6, 5.9);
+const float GM_WIND_OFS[GM_N_WIND] = float[GM_N_WIND](0.0, 0.0, 0.0, 0.0, -6.283185307179586, 0.0);
+const vec4 GM_WIND_W[GM_N_WIND] = vec4[GM_N_WIND](vec4(1.0, 1.0, 1.0, 1.0), vec4(1.0, 0.6, 0.25, 0.7), vec4(1.0, 1.0, 1.0, 1.0), vec4(0.8, 0.5, 0.25, 1.0), vec4(0.8, 0.5, 0.25, 1.0), vec4(0.5, 0.2, 0.0, 0.3));
+const int GM_ARM_MEAN_N = 64;
+const vec4 GM_ARM_MEAN[GM_ARM_MEAN_N] = vec4[GM_ARM_MEAN_N](vec4(0.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0), vec4(9.005174734233428e-21, 4.527768463414435e-12, 1.427541714520627e-7, 5.07808365095065e-18), vec4(3.5718171178136416e-20, 1.3449856533409901e-11, 3.679019381810974e-7, 2.386700894099496e-17), vec4(2.2885232428393132e-17, 4.5668344849087027e-10, 2.4897110024477585e-6, 2.1547903631530432e-14), vec4(9.164677475964448e-12, 4.611550276755766e-7, 0.00010171389060800007, 4.778162739003388e-9), vec4(7.322958915690711e-7, 0.00018615850749736294, 0.002761323446801713, 8.152283555067299e-5), vec4(0.0007503721007087504, 0.007267040318053175, 0.023093165252039777, 0.014270874297816333), vec4(0.021235051795088066, 0.04387489847926986, 0.07925422744979635, 0.08277588722519723), vec4(0.09162615084584656, 0.13240054790209144, 0.17882138222097838, 0.14899698263564196), vec4(0.21253803952863845, 0.2639522315577677, 0.2682266059451978, 0.3223824173601488), vec4(0.1742864553997098, 0.29196907702378594, 0.30753545252988956, 0.3393095185167521), vec4(0.35036283223622616, 0.39610326707603266, 0.37892979037655516, 0.39203946638574055), vec4(0.41124512650637124, 0.4449999382723361, 0.4407295537033994, 0.42188091887010415), vec4(0.29321006362882995, 0.35836090970397066, 0.42717236926865554, 0.34441526876445466), vec4(0.16270747558206797, 0.2608400151986703, 0.38188932839750395, 0.2995719852525829), vec4(0.1643954023838344, 0.2530915387768942, 0.3598510269790787, 0.27940726879328587), vec4(0.19386372197194146, 0.2675212777630551, 0.36433225843456996, 0.23956633180630021), vec4(0.2556047669825993, 0.3088223626865408, 0.39791090533934637, 0.29642613775837273), vec4(0.3842259602647931, 0.37448099046094924, 0.4320554729316238, 0.36852707398010043), vec4(0.3562963081938264, 0.35960068536215867, 0.424183991087496, 0.2946692081925483), vec4(0.2605450643916752, 0.3060000761701844, 0.39486881996540707, 0.2855306259171123), vec4(0.24085036081386443, 0.3106700992506655, 0.3863984628153124, 0.3591077126606445), vec4(0.2782305207352222, 0.3444272200734785, 0.39355598087788823, 0.401774428755657), vec4(0.24512906703883597, 0.3338587293987058, 0.3911098425394548, 0.33681800779990456), vec4(0.16653777831449654, 0.2888689931520994, 0.37750066307309615, 0.2926504263185715), vec4(0.13952777115729006, 0.25727773538070736, 0.3687670279265767, 0.27401049218768014), vec4(0.14993293672099542, 0.2567121090853414, 0.3745577649837736, 0.26330931281099434), vec4(0.18512274263776904, 0.2815686392035199, 0.3881127771724891, 0.27915147592919975), vec4(0.23252575804122502, 0.30280941866978306, 0.3926520038705167, 0.2726105342825367), vec4(0.23451583634557055, 0.2922504363314361, 0.3761949392203016, 0.23472754291693596), vec4(0.20857423283719426, 0.2556255154122642, 0.33968039518511894, 0.2073906350976421), vec4(0.17613329434815758, 0.20901186041758518, 0.2919088326613381, 0.15655441597511632), vec4(0.11959054703802235, 0.15903606566866318, 0.24109212337000613, 0.09846203506218819), vec4(0.06817329280758554, 0.1122967511286078, 0.19184120425716783, 0.05670374636357493), vec4(0.03702319833125005, 0.07424470182702883, 0.14644161226905067, 0.02885337274424105), vec4(0.01967687150131317, 0.04575628427915902, 0.10647246386550699, 0.013519552748216297), vec4(0.01053042163837115, 0.02598079843861608, 0.07326988825869915, 0.006576841904007953), vec4(0.005701275304639956, 0.013594516673188138, 0.047577144527962904, 0.003203980416791513), vec4(0.00293732296370808, 0.006631306156044641, 0.029172940057124654, 0.0014129388590087629), vec4(0.0013649155538198988, 0.0030479509303490615, 0.016953735657925545, 0.0005649978462935623), vec4(0.0005736770526307697, 0.0013232282224673825, 0.009385151375427333, 0.00022807526038819283), vec4(0.00023302728030445954, 0.0005401851863449413, 0.004973566099739303, 0.00010695838529112006), vec4(0.00010382171849735712, 0.0002060390169032047, 0.002533495782274468, 6.19384464503815e-5), vec4(5.4693415627802675e-5, 7.305461932608085e-5, 0.0012442636158288764, 4.15004637203736e-5), vec4(3.2463707046117195e-5, 2.400977499248086e-5, 0.0005904696831907436, 2.9691358244370567e-5), vec4(2.0538933952996482e-5, 7.3072655294387005e-6, 0.00027121388898178014, 2.1073560528939612e-5), vec4(1.3864623458400423e-5, 2.060312260408289e-6, 0.00012074919929421337, 1.3986507374077918e-5), vec4(9.761328389404579e-6, 5.389021031247548e-7, 5.217869892947572e-5, 9.674588694394237e-6), vec4(7.119997715768817e-6, 1.310182611681189e-7, 2.1912241084468767e-5, 7.290768757621156e-6), vec4(5.54204386549669e-6, 2.967605104855487e-8, 8.953332973884837e-6, 5.727967093452721e-6), vec4(4.677841176365615e-6, 6.278185573586221e-9, 3.563508773040037e-6, 4.375283368448616e-6), vec4(4.062021650302538e-6, 1.2438466690390445e-9, 1.3830200163174967e-6, 3.2547626807055732e-6), vec4(3.3777678521686006e-6, 2.314059029537066e-10, 5.239302362690423e-7, 2.4998686601311468e-6), vec4(2.691324538375958e-6, 4.053462173059901e-11, 1.9392243763038397e-7, 1.9470290184608746e-6), vec4(2.1379240712467387e-6, 6.703110518194779e-12, 7.019237300283678e-8, 1.5269841761480223e-6), vec4(1.7378585875735613e-6, 1.0491935694971221e-12, 2.486809669481423e-8, 1.2004237390498415e-6), vec4(1.4279683575181568e-6, 1.5583465225592352e-13, 8.63093472001083e-9, 9.485105290855729e-7), vec4(1.1512015212350224e-6, 2.2017477440808655e-14, 2.9369587432874986e-9, 7.49989414774302e-7), vec4(8.961451971306085e-7, 2.966165461437259e-15, 9.806542093705785e-10, 5.819079449165888e-7), vec4(6.777363710538053e-7, 3.818902106525785e-16, 3.215563527606008e-10, 4.4164998601356946e-7), vec4(5.065511392327775e-7, 4.7092240574437537e-17, 1.036235711725976e-10, 3.306989728561932e-7), vec4(3.797630834120559e-7, 5.5736730614948845e-18, 3.2843496830284067e-11, 2.472344498118595e-7));
 
 const float GM_BULGE_X0 = 1500.0;
 const float GM_BULGE_Y0 = 600.0;
@@ -61,12 +96,7 @@ const float GM_DUST_HOLE = 0.6;
 const float GM_DUST_R_HOLE = 3000.0;
 const float GM_DUST_NUC_AV = 0.16;
 const float GM_DUST_NUC_R = 250.0;
-const float GM_DUST_ARM_AMP = 0.4;
-const float GM_DUST_ARM_DPSI = 0.06;
-const float GM_DUST_ARM_WOB_0 = 0.12;
-const float GM_DUST_ARM_WOB_1 = 0.07;
-const float GM_DUST_ARM_FRAG = 0.45;
-const float GM_DUST_LOCAL_AMP = 0.5;
+const float GM_DUST_ARM_AMP = 0.2;
 // Ruído da poeira (ver dust_noise em model.rs): fBm de ruído de gradiente+valor sobre hash inteiro,
 // não periódico, num domínio cisalhado em espiral.
 const int GM_DUST_NOISE_OCT = 3;
@@ -95,13 +125,13 @@ const float GM_DUST_NOISE_NORM = 1.43;
 
 // Normalizações derivadas (Model::new em model.rs): densidade no plano em R0 (média azimutal) de
 // cada população de disco, densidade central do bojo, coeficiente do halo, A_V/pc da poeira em R0.
-const float GM_N_DISK_0 = 2.81704162510077e-3;
-const float GM_N_DISK_1 = 3.345671658453013e-2;
-const float GM_N_DISK_2 = 7.233884666925434e-2;
+const float GM_N_DISK_0 = 3.218876794372493e-3;
+const float GM_N_DISK_1 = 3.5114158052084565e-2;
+const float GM_N_DISK_2 = 7.145909119759228e-2;
 const float GM_N_DISK_3 = 1.0233802421460837e-2;
 const float GM_N_BULGE = 4.09992256660353;
 const float GM_N_HALO = 2.796337259331317e8;
-const float GM_DUST_A0 = 9.419776898318526e-4;
+const float GM_DUST_A0 = 1.0003556561976059e-3;
 
 const float GM_PI = 3.14159265358979;
 
@@ -160,40 +190,92 @@ const float GM_CLOUD_3_KL = 7.8125e-3;
 const float GM_CLOUD_3_KS = 1.3888888888888888e-2;
 const float GM_CLOUD_3_AMP = 1.5957691216057307e-1;
 
-// Termos de braço comuns a estrelas e poeira: x = cos²(2ψ) dos 4 braços principais,
-// y = envelope radial (0..1), z = crista do Braço Local (0..1).
-vec3 gm_arm_terms(vec2 xy, float r, float dpsi) {
+// Perfis somados dos braços em (x, y), r = |xy| (Model::spiral): (jovem, intermediária, velha,
+// poeira), sem normalizar. Por volta: posição ln R_braço(β) por trechos + ondulação, distância
+// d = R·(ln R − ln R_braço), gaussianas σ, √2σ, 2σ (uma exp e quadrados), faixa de poeira na borda
+// interna, penas na borda externa, falhas e modulação ao longo do braço, rampas nas pontas.
+// Custo por chamada: GM_N_WIND = 6 voltas × (~3 exp + 10 sin/cos + ~60 ALU) + 1 atan + 1 log —
+// ~90 transcendentais. É a parte mais cara do modelo: gm_unresolved_radiance a avalia uma vez por
+// passo para estrelas e poeira juntas.
+vec4 gm_arm_terms(vec2 xy, float r) {
+    const float TAU = 6.283185307179586;
     float rr = max(r, 1.0);
-    float phi = (r > 1.0) ? atan(xy.y, xy.x) : 0.0;
-    float psi = phi - log(rr / GM_R0) * GM_ARM_INV_TAN_PITCH - GM_ARM_PHI0 + dpsi;
-    float c = cos(2.0 * psi);
-    float env = smoothstep(GM_ARM_R_IN0, GM_ARM_R_IN1, r) * (1.0 - smoothstep(GM_ARM_R_OUT0, GM_ARM_R_OUT1, r));
-    // azimute relativo ao do Sol (φ = π), em (−π, π]
-    float dphi = (phi > 0.0) ? phi - GM_PI : phi + GM_PI;
-    float delta = dphi - log(rr / GM_LOCAL_ARM_R) * GM_LOCAL_ARM_INV_TAN;
-    float d = rr * delta * GM_LOCAL_ARM_SIN / GM_LOCAL_ARM_W;
-    float a = (dphi - GM_LOCAL_ARM_PHI_C) / GM_LOCAL_ARM_PHI_SIG;
-    float local = exp(-0.5 * (d * d + a * a));
-    return vec3(c * c, env, local);
+    float lnr = log(rr);
+    float beta0 = GM_PI - atan(xy.y, xy.x);
+    float sig0 = max(336.0 + 0.036 * (rr - 8150.0), 120.0);
+    vec4 s = vec4(0.0);
+    for (int k = 0; k < GM_N_WIND; k++) {
+        float lo = GM_WIND_B_MAX[k] - TAU;
+        float b = lo + mod(beta0 - lo, TAU) + GM_WIND_OFS[k];
+        float taper = smoothstep(GM_WIND_B_MIN[k], GM_WIND_B_MIN[k] + GM_WIND_TAU_OUT[k], b)
+            * (1.0 - smoothstep(GM_WIND_B_MAX[k] - GM_WIND_TAU_IN[k], GM_WIND_B_MAX[k], b));
+        float ph = GM_WIND_PH[k];
+        float db = b - GM_WIND_B_K[k];
+        float ln_arm = GM_WIND_LN_RK[k] - GM_WIND_T_LO[k] * min(db, 0.0) - GM_WIND_T_HI[k] * max(db, 0.0)
+            - GM_WIND_DT_LO2[k] * min(b - GM_WIND_B_LO2[k], 0.0) - GM_WIND_DT_LO3[k] * min(b - GM_WIND_B_LO3[k], 0.0)
+            - GM_WIND_DT_HI2[k] * max(b - GM_WIND_B_HI2[k], 0.0)
+            + GM_ARM_WOB_0 * sin(2.3 * b + ph) + GM_ARM_WOB_1 * sin(5.9 * b + 1.7 * ph);
+        float u = lnr - ln_arm;
+        float d = rr * u;
+        float sig = sig0 * (1.0 + GM_ARM_WIDTH_VAR * sin(3.7 * b + 2.3 * ph));
+        float x2 = d * d / (2.0 * sig * sig);
+        float e_old = exp(-0.25 * x2);
+        float e_mid = e_old * e_old;
+        float e_y = e_mid * e_mid;
+        float amod = 1.0 + GM_ARM_MOD_0 * sin(1.9 * b + 0.7 * ph) + GM_ARM_MOD_1 * sin(4.7 * b + 3.1 * ph);
+        float gap = smoothstep(-0.95, -0.5, sin(2.7 * b + 1.3 * ph));
+        float chi = GM_FEATHER_K * (b + u / GM_FEATHER_DT) + 1.5 * sin(13.0 * b + ph);
+        float c = 0.5 + 0.5 * cos(chi);
+        float c2 = c * c;
+        float c4 = c2 * c2;
+        float fea = c4 * c4 * smoothstep(-0.3, 0.7, sin(0.21 * chi + 2.0 * ph)) * smoothstep(0.4 * sig, sig, d)
+            * exp(-max(d, 0.0) / (GM_FEATHER_REACH * sig));
+        float tl = (d + GM_DUST_LANE_OFS * sig) / (GM_DUST_LANE_W * sig);
+        float ed = exp(-0.5 * tl * tl);
+        vec4 w = GM_WIND_W[k];
+        s += taper * vec4(amod * gap * w.x * (e_y + GM_FEATHER_AMP * fea),
+                          amod * (0.5 + 0.5 * gap) * w.y * e_mid,
+                          w.z * e_old,
+                          amod * w.w * (ed + 0.6 * GM_FEATHER_AMP * fea));
+    }
+    return s * smoothstep(GM_ARM_R_CUT_0, GM_ARM_R_CUT_1, r);
+}
+
+// Média azimutal dos perfis no anel de raio r (Model::arm_mean_at): interpolação linear na tabela.
+vec4 gm_arm_mean(float r) {
+    float u = min(r * (1.0 / GM_ARM_MEAN_DR), float(GM_ARM_MEAN_N - 1) - 1e-3);
+    int i = int(u);
+    return mix(GM_ARM_MEAN[i], GM_ARM_MEAN[i + 1], u - float(i));
+}
+
+// gm_disk_surface com os braços já avaliados (sp = gm_arm_terms, sm = gm_arm_mean em r).
+vec4 gm_disk_surface_arms(vec2 xy, float r, vec4 sp, vec4 sm) {
+    float r2 = dot(xy, xy);
+    float er = exp(-(r - GM_R0) / GM_THIN_RD);
+    float hole = exp(-r2 / (GM_R_HOLE * GM_R_HOLE));
+    // barra longa: cos¹⁶(φ − φ_b) sem atan
+    float cb = (xy.x * GM_BAR_COS + xy.y * GM_BAR_SIN) / max(r, 1.0);
+    float c2 = cb * cb;
+    float c4 = c2 * c2;
+    float c8 = c4 * c4;
+    float bar = smoothstep(GM_LONG_BAR_R_0, GM_LONG_BAR_R_1, r) * (1.0 - smoothstep(GM_LONG_BAR_R_2, GM_LONG_BAR_R_3, r))
+        * (c8 * c8 * GM_LONG_BAR_INV_MEAN - 1.0);
+    vec3 amp = vec3(GM_ARM_AMP_0, GM_ARM_AMP_1, GM_ARM_AMP_2);
+    vec3 dpl = vec3(GM_ARM_DEPLETE_0, GM_ARM_DEPLETE_1, GM_ARM_DEPLETE_2);
+    vec3 den = max(sm.xyz, vec3(GM_ARM_FLOOR_0, GM_ARM_FLOOR_1, GM_ARM_FLOOR_2));
+    vec3 dep = dpl + (vec3(1.0) - dpl) * sm.xyz / den;
+    vec3 f = vec3(1.0) - amp * dep + amp * sp.xyz / den;
+    vec3 thin = vec3(GM_N_DISK_0, GM_N_DISK_1, GM_N_DISK_2) * er
+        * (vec3(1.0) - vec3(GM_THIN_HOLE_0, GM_THIN_HOLE_1, GM_THIN_HOLE_2) * hole) * f
+        * (vec3(1.0) + vec3(GM_LONG_BAR_AMP_0, GM_LONG_BAR_AMP_1, GM_LONG_BAR_AMP_2) * bar);
+    float thick = GM_N_DISK_3 * exp(-(r - GM_R0) / GM_THICK_RD);
+    return vec4(thin, thick);
 }
 
 // Densidade no plano z = 0 das 4 populações de disco em (x, y).
 vec4 gm_disk_surface(vec2 xy) {
-    float r2 = dot(xy, xy);
-    float r = sqrt(r2);
-    vec3 t = gm_arm_terms(xy, r, 0.0);
-    float er = exp(-(r - GM_R0) / GM_THIN_RD);
-    float hole = exp(-r2 / (GM_R_HOLE * GM_R_HOLE));
-    float c2 = t.x;
-    vec3 shape = vec3(c2 * c2 * c2, c2 * c2, c2);
-    vec3 amp = vec3(GM_ARM_AMP_0, GM_ARM_AMP_1, GM_ARM_AMP_2) * t.y;
-    vec3 f = vec3(1.0) - amp
-        + amp * shape * vec3(GM_ARM_INV_MEAN_0, GM_ARM_INV_MEAN_1, GM_ARM_INV_MEAN_2)
-        + vec3(GM_LOCAL_ARM_AMP_0, GM_LOCAL_ARM_AMP_1, GM_LOCAL_ARM_AMP_2) * t.z;
-    vec3 thin = vec3(GM_N_DISK_0, GM_N_DISK_1, GM_N_DISK_2) * er
-        * (vec3(1.0) - vec3(GM_THIN_HOLE_0, GM_THIN_HOLE_1, GM_THIN_HOLE_2) * hole) * f;
-    float thick = GM_N_DISK_3 * exp(-(r - GM_R0) / GM_THICK_RD);
-    return vec4(thin, thick);
+    float r = length(xy);
+    return gm_disk_surface_arms(xy, r, gm_arm_terms(xy, r), gm_arm_mean(r));
 }
 
 // Densidade das 4 populações de disco (fino jovem, intermediário, velho, espesso).
@@ -233,25 +315,23 @@ void gm_density(vec3 p, out float rho[GM_N_POP]) {
     rho[5] = gm_density_halo(p);
 }
 
-// Poeira sem o ruído no plano z = 0 (A_V/pc, .x) e escala de altura local com flare (pc, .y):
-// a poeira suave em (x, y, z) é .x · exp(−|z|/.y).
-vec2 gm_dust_plane(vec2 xy) {
-    float r2 = dot(xy, xy);
-    float r = sqrt(r2);
-    // braços da poeira menos regulares que os das estrelas: pitch ondulado e contraste variável
-    // ao longo de cada braço (harmônicos inteiros em φ, contínuos na costura ±π)
-    float phi = r > 1.0 ? atan(xy.y, xy.x) : 0.0;
-    float lx = log(max(r, 1.0) * (1.0 / GM_R0));
-    float wob = GM_DUST_ARM_WOB_0 * sin(3.0 * phi + 9.0 * lx + 0.7) + GM_DUST_ARM_WOB_1 * sin(7.0 * phi - 13.0 * lx + 2.1);
-    float frag = 1.0 + GM_DUST_ARM_FRAG * sin(3.0 * phi - 11.0 * lx + 1.3);
-    vec3 t = gm_arm_terms(xy, r, GM_DUST_ARM_DPSI + wob);
-    float a = GM_DUST_ARM_AMP * t.y * frag;
-    float c6 = t.x * t.x * t.x;
-    float arm = 1.0 - a + a * c6 * GM_ARM_INV_MEAN_0 + GM_DUST_LOCAL_AMP * t.z;
+// gm_dust_plane com os braços já avaliados (r2 = |xy|², r = √r2; sd, sm = componente .w de
+// gm_arm_terms e de gm_arm_mean em r).
+vec2 gm_dust_plane_arms(float r2, float r, float sd, float sm) {
+    // faixas de poeira na borda interna dos mesmos braços das estrelas
+    float arm = 1.0 + GM_DUST_ARM_AMP * (sd - sm) / max(sm, GM_ARM_FLOOR_3);
     float hole = 1.0 - GM_DUST_HOLE * exp(-r2 / (GM_DUST_R_HOLE * GM_DUST_R_HOLE));
     float disk = GM_DUST_A0 * exp(-(r - GM_R0) / GM_DUST_RD) * hole * arm;
     float nuc = GM_DUST_NUC_AV * exp(-r2 / (GM_DUST_NUC_R * GM_DUST_NUC_R));
     return vec2(disk + nuc, GM_DUST_HZ * exp((r - GM_R0) / GM_DUST_R_FLARE));
+}
+
+// Poeira sem o ruído no plano z = 0 (A_V/pc, .x) e escala de altura local com flare (pc, .y):
+// a poeira suave em (x, y, z) é .x · exp(−|z|/.y). Avalia os braços (caro: ver gm_arm_terms).
+vec2 gm_dust_plane(vec2 xy) {
+    float r2 = dot(xy, xy);
+    float r = sqrt(r2);
+    return gm_dust_plane_arms(r2, r, gm_arm_terms(xy, r).w, gm_arm_mean(r).w);
 }
 
 // Uma nuvem: elipsoide gaussiano com eixo longo `ax` no céu e eixo de profundidade `vw` (linha de
@@ -468,14 +548,19 @@ vec3 gm_unresolved_radiance(vec3 ro, vec3 rd, float m_lim, bool dust, sampler2D 
         float zb = za + rd.z * ds;
         vec4 eb = exp(-abs(zb) * inv_hz);
         // discos: densidade de superfície no ponto × média vertical exata no passo
-        vec4 disk = gm_disk_surface(pm.xy) * gm_zavg(za, zb, ea, eb, hz);
+        // (braços avaliados uma vez por passo, para estrelas e poeira)
+        float r2m = dot(pm.xy, pm.xy);
+        float rm = sqrt(r2m);
+        vec4 sp = gm_arm_terms(pm.xy, rm);
+        vec4 sa = gm_arm_mean(rm);
+        vec4 disk = gm_disk_surface_arms(pm.xy, rm, sp, sa) * gm_zavg(za, zb, ea, eb, hz);
         float bulge = gm_density_bulge(pm);
         float halo = gm_density_halo(pm);
         // poeira do passo (mag V); o ruído só é avaliado onde há poeira que importe
         float dav = 0.0;
         if (dust) {
             // poeira no plano e escala de altura local (com flare) no ponto do passo + nuvens próximas
-            vec2 dp = gm_dust_plane(pm.xy);
+            vec2 dp = gm_dust_plane_arms(r2m, rm, sp.w, sa.w);
             dav = (dp.x * gm_zavg1(za, zb, exp(-abs(za) / dp.y), exp(-abs(zb) / dp.y), dp.y) + gm_dust_clouds(pm)) * ds;
             if (dav > 1e-5) {
                 dav *= exp(GM_DUST_NOISE_S * gm_dust_noise(pm)) * (1.0 / GM_DUST_NOISE_NORM);

@@ -67,6 +67,19 @@ pub fn format_distance(pc: f64) -> String {
     format!("{sign}{} {unit}", sig4(value))
 }
 
+/// Distância com a unidade de [`format_distance`] e, quando ela for pc/kpc/Mpc, também em anos-luz
+/// ("2.637 pc · 8.601 ly", "8.178 kpc · 26673 ly"). Abaixo de 1 pc é igual a [`format_distance`].
+pub fn format_distance_ly(pc: f64) -> String {
+    let main = format_distance(pc);
+    if pc.is_finite() && pc.abs() >= 1.0 {
+        let ly = pc.abs() / LY_PC;
+        let ly_s = if ly >= 1.0e7 { format!("{ly:.2e}") } else { sig4(ly) };
+        format!("{main} · {ly_s} ly")
+    } else {
+        main
+    }
+}
+
 /// Velocidade legível a partir de pc/s. Abaixo de 1% de c: "12.50 m/s", "29.78 km/s". Acima:
 /// unidade de distância por segundo seguida do múltiplo de c — "150000 km/s (0.500 c)",
 /// "1.000 AU/s (499.0 c)", "1.000 pc/s (1.03e8 c)". Usa o módulo (velocidade escalar).
@@ -133,6 +146,15 @@ mod tests {
         assert_eq!(format_distance(999.9), "999.9 pc");
         assert_eq!(format_distance(1000.0), "1.000 kpc");
         assert_eq!(format_distance(1.0e6), "1.000 Mpc");
+    }
+
+    #[test]
+    fn distances_with_ly() {
+        assert_eq!(format_distance_ly(2.6371), "2.637 pc · 8.601 ly");
+        assert_eq!(format_distance_ly(8178.0), "8.178 kpc · 26673 ly");
+        assert_eq!(format_distance_ly(AU_PC), "1.000 AU");
+        assert_eq!(format_distance_ly(0.5 * LY_PC), "0.500 ly");
+        assert_eq!(format_distance_ly(f64::NAN), "?");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 #version 460
-// PASSE BRILHANTE: o prefixo brilhante dos draws de chunk (estrelas que não cabem num ponto, que
-// recebem a PSF do instrumento ou que foram comprimidas — needs_bright, a mesma classificação que
-// os pontos/quads usam para recusá-las). Instanciado, uma instância por estrela, em dois draws
-// (TRIANGLE_LIST): draw 0 = parte 0 (núcleo, kernel do modo ativo, + brilho difuso), 6 vértices;
+// PASSE BRILHANTE: o prefixo brilhante dos draws de chunk (estrelas que não cabem num ponto ou que
+// recebem a PSF do instrumento — needs_bright, a mesma classificação que os pontos/quads usam para
+// recusá-las). Instanciado, uma instância por estrela, em dois draws (TRIANGLE_LIST): draw 0 =
+// parte 0 (núcleo: PSF do instrumento misturada ao núcleo fraco, + anel do olho), 6 vértices;
 // draw 1 = partes 1… (raios do olho, fx.glsl / braços dos picos do telescópio, psf.glsl),
 // 6·n_raios vértices, só para as estrelas que a seleção marcou com BRIGHT_ARMS.
 #include "psf.glsl"
@@ -33,7 +33,7 @@ layout(set = 0, binding = 8, std430) readonly buffer BrightList {
 layout(location = 0) flat out TrailV v_k;
 layout(location = 4) flat out FxV v_fx;
 layout(location = 7) flat out int v_part;
-layout(location = 8) flat out vec4 v_psf;  // telescópio, parte 0: energia que falta (centro)
+layout(location = 8) flat out vec4 v_psf;  // parte 0: telescópio = energia que falta (centro); olho = energia da PSF do olho
 
 void main() {
     bool arm_draw = gl_DrawID != 0;
@@ -79,21 +79,20 @@ void main() {
     }
     vec2 pos;
     TrailGeo g;
+    // PSF física misturada ao núcleo fraco entre E0 e 4·E0 (psf_beta).
+    float beta = psf_beta(max3(energy));
     if (fx_mode() == 1) {
-        // Telescópio: PSF física (psf.glsl) com a energia (comprimida por C2, se for o caso), misturada
-        // ao kernel compacto entre E0 e 4·E0.
-        vec3 ed = fx_scale_c2(energy);
-        float beta = psf_beta(max3(energy));
+        // Telescópio: PSF física (psf.glsl).
         FxV pv;
         vec3 miss;
         float reach;
-        bool vis = psf_part(part, corner, ed * beta, arms, px_open, px_now, pv, miss, reach, pos);
+        vec3 disc_unused;
+        bool vis = psf_part(part, corner, energy * beta, arms, vec3(0.0), px_open, px_now, pv, miss, disc_unused, reach, pos);
         v_fx = pv;
         if (part > 0) {
             gl_Position = vis ? px_to_clip(pos) : CULL_POS;
             return;
         }
-        v_fx.b.w = max3(energy) > U.fx0.w ? 1.0 : 0.0;
         v_psf = vec4(miss, 0.0);
         vec2 delta = px_now - px_open;
         float L = length(delta);
@@ -101,7 +100,7 @@ void main() {
         g.dir = L > 1e-4 ? delta / L : vec2(1.0, 0.0);
         g.ext = vec2(0.5 * L, 0.0);
         if (beta < 1.0) {
-            trail_kernel(ed * (1.0 - beta), px_open, px_now, g, v_k);
+            trail_kernel(energy * (1.0 - beta), px_open, px_now, g, v_k);
         }
         vec2 ext = max(g.ext, vec2(reach + 0.5 * L, reach));
         vec2 perp = vec2(-g.dir.y, g.dir.x);
@@ -109,27 +108,42 @@ void main() {
         gl_Position = px_to_clip(pos);
         return;
     }
-    // Compacto / olho: divisão de fx_split (núcleo / agulhas / anel).
+    // Olho: divisão de fx_split (núcleo / agulhas / anel); o núcleo é a PSF física do olho (ponto +
+    // ofuscamento da CIE, eye_*).
     FxSplit sp = fx_split(energy);
     if (part > 0 && !(max3(sp.rays) > 0.0)) {
         gl_Position = CULL_POS;
         return;
     }
-    // Início dos raios pela energia-base do núcleo (sem as agulhas invisíveis, que só a parte 0 soma).
+    // Início dos raios: fração do meio-lado do núcleo fraco (sem as agulhas invisíveis, que só a
+    // parte 0 soma).
     vec3 e_core = sp.core;
-    float a = fx_ray_start(static_half_side(e_core), 0.0);
+    float a = fx_ray_start(STATIC_HALF_SIDE, 0.0);
     if (part > 0) {
         bool vis = fx_ray_vertex(part, corner, sp.rays, 1.0, px_open, px_now, a, fx_seed(in_pos), pos, v_fx);
         gl_Position = vis ? px_to_clip(pos) : CULL_POS;
         return;
     }
-    // Raios fora do draw dos raios (a seleção não marcou) ou invisíveis: a energia volta ao núcleo.
-    e_core += sp.rays * (arms ? fx_hidden_frac(max3(sp.rays), a) : 1.0);
-    trail_kernel(e_core, px_open, px_now, g, v_k);
-    float reach = max3(sp.glow) > 0.0 ? fx_glow_reach(sp.glow) : 0.0;
-    v_fx.a = vec4(g.center, px_now - px_open);
-    v_fx.b = vec4(sp.glow, sp.compressed ? 1.0 : 0.0);
-    vec2 ext = max(g.ext, vec2(reach + 0.5 * length(px_now - px_open), reach));
+    // Raios fora do draw dos raios (a seleção não marcou), invisíveis e o começo dos visíveis: a
+    // energia volta ao núcleo.
+    e_core += sp.rays * (arms ? fx_hidden(sp.rays, a, fx_seed(in_pos)) : vec3(1.0));
+    vec2 delta = px_now - px_open;
+    float L = length(delta);
+    g.center = 0.5 * (px_open + px_now);
+    g.dir = L > 1e-4 ? delta / L : vec2(1.0, 0.0);
+    g.ext = vec2(0.5 * L, 0.0);
+    if (beta < 1.0) {
+        trail_kernel(e_core * (1.0 - beta), px_open, px_now, g, v_k);
+    }
+    float reach = max3(sp.glow) > 0.0 ? fx_glow_reach() : 0.0;
+    v_fx.a = vec4(g.center, delta);
+    v_fx.b = vec4(sp.glow, 0.0);
+    vec3 disc_unused;
+    vec2 rs = eye_setup(e_core * beta, vec3(0.0), disc_unused);
+    v_fx.c = vec4(rs, 0.0, 0.0);
+    v_psf = vec4(e_core * beta, 0.0);
+    reach = max(reach, rs.x + 1.0);
+    vec2 ext = max(g.ext, vec2(reach + 0.5 * L, reach));
     vec2 perp = vec2(-g.dir.y, g.dir.x);
     pos = g.center + g.dir * (corner.x * (ext.x + QUAD_PAD)) + perp * (corner.y * (ext.y + QUAD_PAD));
     gl_Position = px_to_clip(pos);

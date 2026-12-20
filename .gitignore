@@ -1,2 +1,7 @@
 /target
 /data/cache
+
+# Imagens geradas por testes, exemplos e screenshots: ficam só no disco local
+/screenshots/
+/crates/sv-galaxy/diagnostics/
+/crates/sv-render/screenshots/

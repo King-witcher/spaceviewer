@@ -42,11 +42,31 @@ impl StarFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            StarFilter::All => "todas",
-            StarFilter::Catalog => "catálogo",
+            StarFilter::All => "Todas",
+            StarFilter::Catalog => "Catálogo",
             StarFilter::Designated => "Bayer/Flamsteed",
-            StarFilter::Named => "com nome",
+            StarFilter::Named => "Com nome",
         }
+    }
+
+    /// Nome usado na linha de comando e no arquivo de configurações.
+    pub fn key(self) -> &'static str {
+        match self {
+            StarFilter::All => "todas",
+            StarFilter::Catalog => "catalogo",
+            StarFilter::Designated => "bayer",
+            StarFilter::Named => "nome",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Some(match s {
+            "todas" | "all" => StarFilter::All,
+            "catalogo" | "catálogo" | "catalog" => StarFilter::Catalog,
+            "bayer" | "designated" => StarFilter::Designated,
+            "nome" | "named" => StarFilter::Named,
+            _ => return None,
+        })
     }
 
     fn accepts(self, n: &sv_catalog::StarNames) -> bool {
@@ -96,7 +116,6 @@ pub struct CullParams {
     pub e_cut_v: f64,
     pub lut_max: f64,
     pub bright_energy: f64,
-    pub saturation: f64,
     /// Margem extra de frustum em px (rastro do motion blur).
     pub extra_margin_px: f64,
 }
@@ -428,7 +447,7 @@ impl Streamer {
 
             // Frustum contra a esfera envolvente, com margem para o maior sprite possível do chunk.
             let e_max = c.lums[0] as f64 * p.k * p.lut_max / md2;
-            let sprite_px = (5.0 * (e_max / (std::f64::consts::TAU * p.saturation)).sqrt() + 4.0).min(2048.0);
+            let sprite_px = (5.0 * (e_max / std::f64::consts::TAU).sqrt() + 4.0).min(2048.0);
             let margin = (sprite_px + p.extra_margin_px) * px_to_tan;
             let pc = p.view * rel;
             let depth = -pc.z;
