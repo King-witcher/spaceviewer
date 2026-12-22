@@ -6,7 +6,15 @@ Desenho técnico em [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Rodar
 
-Requisitos: Rust, Vulkan SDK (`glslc`), CMake e MSVC (a SDL3 é compilada da fonte).
+Requisitos: Rust, Vulkan SDK (`glslc`), CMake e um compilador C (a SDL3 é compilada da fonte):
+MSVC no Windows; no macOS, as Command Line Tools do Xcode.
+
+**macOS (Apple Silicon):** instale o [Vulkan SDK da LunarG](https://vulkan.lunarg.com/sdk/home#mac)
+marcando a instalação global (põe `libvulkan`, MoltenVK e `glslc` em `/usr/local`) e o CMake
+(`brew install cmake`). O Vulkan roda sobre o Metal pelo MoltenVK; o loader é carregado em tempo de
+execução de `$VULKAN_SDK/lib`, `/usr/local/lib` ou `/opt/homebrew/lib` (`SDL_VULKAN_LIBRARY` aponta
+outro arquivo). Em telas Retina a imagem sai na resolução nativa. F11/F12 no Mac costumam ser do
+sistema: use fn+F11 / fn+F12.
 
 ```
 cargo run --release
@@ -41,7 +49,8 @@ dela à direita.
 | F1 / F2 / F3 | ajuda / esconder toda a interface / painel técnico (m_lim, blocos, tempos de GPU) |
 | F11 / F12 | tela cheia / screenshot em `screenshots/` |
 
-Configurações (Esc) ficam em `%APPDATA%\spaceviewer\settings.txt` (`chave = valor`; apague para voltar
+Configurações (Esc) ficam em `%APPDATA%\spaceviewer\settings.txt` (macOS:
+`~/Library/Application Support/spaceviewer/settings.txt`) (`chave = valor`; apague para voltar
 aos padrões). Opções da linha de comando valem só para aquela execução; `--hidden`/`--screenshot`/`--bench`
 não leem nem gravam o arquivo. Padrões: tela cheia, motion blur ligado, cor vista do espaço, exposição
 manual (m 3). A exposição automática (`--auto-exposure`) adapta-se à luz para onde se olha, entre um

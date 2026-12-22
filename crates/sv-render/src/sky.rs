@@ -802,6 +802,20 @@ impl Sky {
         if pred <= 0.0 || !(ms > 0.0) {
             return;
         }
+        // macOS (MoltenVK / KosmicKrisp): a GPU da Apple só marca tempo nas fronteiras dos encoders
+        // do Metal, e boa parte das leituras entre dispatches de compute volta ~0 mesmo com centenas
+        // de ms de trabalho. Aceitas como estão, derrubam o custo estimado e o orçamento manda
+        // montagens inteiras num quadro (segundos de GPU, a máquina toda trava). Lá, leitura abaixo
+        // de 1/5 da previsão é tratada como inválida: o custo só decai devagar (1% por quadro) e as
+        // leituras válidas o corrigem.
+        if cfg!(target_os = "macos") && (ms as f64) < 0.2 * pred {
+            for (i, &r) in work.iter().enumerate() {
+                if r > 0 {
+                    self.ms_per_row[i] = (self.ms_per_row[i] * 0.99).clamp(1e-6, 10.0);
+                }
+            }
+            return;
+        }
         let k = (ms as f64 / pred).clamp(0.1, 10.0).sqrt();
         for (i, &r) in work.iter().enumerate() {
             if r > 0 {

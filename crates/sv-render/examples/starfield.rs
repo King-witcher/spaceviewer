@@ -149,6 +149,10 @@ fn main() -> Result<()> {
     let has = |f: &str| args.iter().any(|a| a == f);
     let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
 
+    // macOS: a SDL3 e o renderer carregam o mesmo loader do Vulkan (o dyld não acha o de /usr/local/lib).
+    if let Some(lib) = sv_render::vulkan_library_path() {
+        sdl3::hint::set("SDL_VULKAN_LIBRARY", &lib.to_string_lossy());
+    }
     let sdl = sdl3::init().map_err(|e| anyhow!("SDL_Init: {e}"))?;
     let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
 

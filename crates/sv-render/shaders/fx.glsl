@@ -39,7 +39,8 @@
 // λ dominante dos primários sRGB / λ do verde (os mesmos de GM_EXT_K_*).
 const vec3 FX_LAMBDA = vec3(611.4, 549.1, 464.3) / 549.1;
 // Cantos dos dois triângulos de uma parte (TRIANGLE_LIST, 6 vértices por parte).
-const vec2 FX_CORNERS[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0));
+// Global não-const (indexado por gl_VertexIndex): vira array em `constant` no Metal (ver GM_*_T).
+vec2 FX_CORNERS[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0));
 const float FX_RING_K = 3.5;
 // Agulhas: abertura (rad) da cunha e escala da coroa (raios do anel lenticular).
 const float FX_NEEDLE_SPREAD = 0.02;

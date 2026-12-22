@@ -37,6 +37,49 @@ unsafe extern "system" fn debug_callback(
     vk::FALSE
 }
 
+/// Loader do Vulkan: ligado no link fora do macOS.
+#[cfg(not(target_os = "macos"))]
+fn load_entry() -> Result<ash::Entry> {
+    Ok(ash::Entry::linked())
+}
+
+/// Arquivo do loader do Vulkan no macOS, que a SDL3 e o ash precisam usar em comum (a SDL cria a
+/// surface pelo `vkGetInstanceProcAddr` dele): `SDL_VULKAN_LIBRARY`, `$VULKAN_SDK/lib`, a instalação
+/// global do Vulkan SDK (/usr/local/lib) e o Homebrew (`vulkan-loader`). O dyld não procura em
+/// /usr/local/lib sozinho, por isso o caminho absoluto. `None` fora do macOS (loader ligado no link).
+pub fn vulkan_library_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::path::PathBuf;
+        if let Some(p) = std::env::var_os("SDL_VULKAN_LIBRARY") {
+            return Some(p.into());
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
+            candidates.push(PathBuf::from(sdk).join("lib").join("libvulkan.1.dylib"));
+        }
+        candidates.push("/usr/local/lib/libvulkan.1.dylib".into());
+        candidates.push("/opt/homebrew/lib/libvulkan.1.dylib".into());
+        candidates.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn load_entry() -> Result<ash::Entry> {
+    let path = vulkan_library_path().ok_or_else(|| {
+        anyhow!(
+            "não encontrei o loader do Vulkan (libvulkan.1.dylib): instale o Vulkan SDK da LunarG com a \
+             instalação global (/usr/local/lib), `brew install vulkan-loader molten-vk`, ou aponte \
+             SDL_VULKAN_LIBRARY para o arquivo"
+        )
+    })?;
+    log::debug!("loader Vulkan: {}", path.display());
+    // SAFETY: carrega a biblioteca do loader; o ash só resolve vkGetInstanceProcAddr dela.
+    unsafe { ash::Entry::load_from(&path) }.map_err(|e| anyhow!("carregando {}: {e}", path.display()))
+}
+
 /// Tipo de memória desejado para um buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemKind {
@@ -102,7 +145,7 @@ impl Gpu {
         create_surface: impl FnOnce(&ash::Entry, &ash::Instance) -> Result<vk::SurfaceKHR>,
     ) -> Result<Self> {
         unsafe {
-            let entry = ash::Entry::linked();
+            let entry = load_entry()?;
             let app_name = c"spaceviewer";
             let app_info = vk::ApplicationInfo::default()
                 .application_name(app_name)
@@ -119,6 +162,17 @@ impl Gpu {
                 }
             }
             let mut ext_ptrs: Vec<*const i8> = instance_extensions.iter().map(|e| e.as_ptr()).collect();
+            // Implementações "portability" (MoltenVK no macOS) só são listadas pelo loader com
+            // VK_KHR_portability_enumeration + ENUMERATE_PORTABILITY_KHR. A SDL3 já pede a extensão no
+            // macOS; ligamos sempre que o loader a oferece (sem duplicar).
+            let portability_enum = ash::khr::portability_enumeration::NAME;
+            let has_portability_enum = entry
+                .enumerate_instance_extension_properties(None)?
+                .iter()
+                .any(|e| e.extension_name_as_c_str().ok() == Some(portability_enum));
+            if has_portability_enum && !instance_extensions.iter().any(|e| e.as_c_str() == portability_enum) {
+                ext_ptrs.push(portability_enum.as_ptr());
+            }
             let mut layer_ptrs: Vec<*const i8> = Vec::new();
             if validation_active {
                 layer_ptrs.push(validation_layer.as_ptr());
@@ -142,6 +196,9 @@ impl Gpu {
                 .application_info(&app_info)
                 .enabled_extension_names(&ext_ptrs)
                 .enabled_layer_names(&layer_ptrs);
+            if has_portability_enum {
+                instance_info = instance_info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+            }
             if validation_active {
                 instance_info = instance_info.push_next(&mut messenger_info).push_next(&mut validation_features);
             }
@@ -235,7 +292,17 @@ impl Gpu {
             let priorities = [1.0f32];
             let queue_infos =
                 [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
-            let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
+            // VK_KHR_portability_subset (MoltenVK): obrigatória quando o dispositivo a anuncia.
+            let mut dev_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+            let portability_subset = ash::khr::portability_subset::NAME;
+            if instance
+                .enumerate_device_extension_properties(pdev)?
+                .iter()
+                .any(|e| e.extension_name_as_c_str().ok() == Some(portability_subset))
+            {
+                log::info!("dispositivo portability (VK_KHR_portability_subset)");
+                dev_exts.push(portability_subset.as_ptr());
+            }
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&dev_exts)

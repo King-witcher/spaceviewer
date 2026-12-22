@@ -114,7 +114,35 @@ fn process_cpu_seconds() -> Option<f64> {
     Some(t(&k) + t(&u))
 }
 
-#[cfg(not(windows))]
+/// macOS (sem /proc): getrusage(RUSAGE_SELF).
+#[cfg(target_os = "macos")]
+fn process_cpu_seconds() -> Option<f64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeVal {
+        sec: i64,
+        usec: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct RUsage {
+        utime: TimeVal,
+        stime: TimeVal,
+        rest: [i64; 14],
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+    }
+    let mut r = RUsage::default();
+    // SAFETY: RUSAGE_SELF (0) e ponteiro para uma `struct rusage` local com o layout do Darwin.
+    if unsafe { getrusage(0, &mut r) } != 0 {
+        return None;
+    }
+    let t = |v: &TimeVal| v.sec as f64 + v.usec as f64 * 1e-6;
+    Some(t(&r.utime) + t(&r.stime))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn process_cpu_seconds() -> Option<f64> {
     // /proc/self/stat: campos 14 e 15 (utime, stime) em ticks; assume 100 ticks/s.
     let s = std::fs::read_to_string("/proc/self/stat").ok()?;

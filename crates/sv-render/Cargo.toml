@@ -14,6 +14,11 @@ egui = "0.36"
 egui-ash-renderer = "0.13"
 png = "0.18"
 
+# Windows/Linux: loader do Vulkan ligado no link (vulkan-1.dll / libvulkan.so). macOS: carregado com
+# dlopen (`Entry::load`), porque o libvulkan do Vulkan SDK não é encontrável pelo link sem rpath.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash = { workspace = true, features = ["linked"] }
+
 [dev-dependencies]
 env_logger.workspace = true
 # Só no exemplo (testes da luz não resolvida/extinção contra a referência de CPU, cenas reais);

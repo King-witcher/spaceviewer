@@ -5,14 +5,27 @@ use std::sync::Arc;
 use sv_render::egui;
 use sv_render::UiFrame;
 
-/// Fontes: Segoe UI (e Semibold, e Segoe UI Symbol para ☉ e afins) quando instaladas; senão as
-/// do egui. A família "semibold" sempre existe.
+/// Arquivos de fonte do sistema: (normal, semibold, símbolos).
+#[cfg(target_os = "macos")]
+fn system_font_files() -> [std::path::PathBuf; 3] {
+    let sup = std::path::Path::new("/System/Library/Fonts/Supplemental");
+    [sup.join("Arial.ttf"), sup.join("Arial Bold.ttf"), sup.join("Arial Unicode.ttf")]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_font_files() -> [std::path::PathBuf; 3] {
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+    [dir.join("segoeui.ttf"), dir.join("seguisb.ttf"), dir.join("seguisym.ttf")]
+}
+
+/// Fontes: Segoe UI (e Semibold, e Segoe UI Symbol para ☉ e afins) no Windows, Arial (Bold, Unicode)
+/// no macOS, quando instaladas; senão as do egui. A família "semibold" sempre existe.
 fn install_fonts(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
-    let mut load = |key: &str, file: &str| -> bool {
-        match std::fs::read(dir.join(file)) {
+    let [f_regular, f_semibold, f_symbols] = system_font_files();
+    let mut load = |key: &str, file: &std::path::Path| -> bool {
+        match std::fs::read(file) {
             Ok(d) => {
                 fonts.font_data.insert(key.to_owned(), Arc::new(FontData::from_owned(d)));
                 true
@@ -20,9 +33,9 @@ fn install_fonts(ctx: &egui::Context) {
             Err(_) => false,
         }
     };
-    let regular = load("segoe", "segoeui.ttf");
-    let semibold = load("segoe_sb", "seguisb.ttf");
-    let symbols = load("segoe_sym", "seguisym.ttf");
+    let regular = load("segoe", &f_regular);
+    let semibold = load("segoe_sb", &f_semibold);
+    let symbols = load("segoe_sym", &f_symbols);
     let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = base.clone();
     if regular {

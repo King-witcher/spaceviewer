@@ -49,6 +49,7 @@ mod sky;
 
 pub use ash;
 pub use egui;
+pub use gpu::vulkan_library_path;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;

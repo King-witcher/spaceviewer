@@ -14,7 +14,9 @@ log = "0.4"
 env_logger = "0.11"
 rayon = "1"
 crossbeam-channel = "0.5"
-ash = { version = "0.38", features = ["linked"] }
+# `linked` (loader ligado no link) só fora do macOS: lá o loader do Vulkan SDK é `@rpath/libvulkan.1.dylib`
+# e é carregado em tempo de execução (ver crates/sv-render/Cargo.toml e gpu.rs).
+ash = "0.38"
 sv-core = { path = "crates/sv-core" }
 
 [package]

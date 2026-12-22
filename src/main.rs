@@ -164,8 +164,13 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
-/// `%APPDATA%\spaceviewer\settings.txt` (ou `~/.config/spaceviewer/settings.txt`).
+/// `%APPDATA%\spaceviewer\settings.txt`, `~/Library/Application Support/spaceviewer/settings.txt` no
+/// macOS, ou `~/.config/spaceviewer/settings.txt`.
 fn prefs_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(h) = std::env::var_os("HOME") {
+        return Some(PathBuf::from(h).join("Library/Application Support/spaceviewer/settings.txt"));
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     })?;
@@ -343,10 +348,16 @@ fn main() -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1);
     rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("sv-gen-{i}")).build_global().ok();
 
+    // macOS: a SDL3 e o renderer carregam o mesmo loader do Vulkan (o dyld não acha o de /usr/local/lib).
+    if let Some(lib) = sv_render::vulkan_library_path() {
+        sdl3::hint::set("SDL_VULKAN_LIBRARY", &lib.to_string_lossy());
+    }
     let sdl = sdl3::init().map_err(|e| anyhow!("SDL: {e}"))?;
     let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
     let mut wb = video.window("spaceviewer", args.res.0, args.res.1);
-    wb.vulkan().resizable().position_centered();
+    // high_pixel_density: em telas Retina o alvo fica na resolução nativa (sem ele a SDL3 entrega
+    // metade da resolução, ampliada); no Windows não muda nada.
+    wb.vulkan().resizable().position_centered().high_pixel_density();
     // Tela cheia = "desktop" sem borda (SDL3 sem modo de vídeo explícito). O modo invisível fica
     // sempre em janela no tamanho de --res.
     let mut applied_fullscreen = !args.hidden && prefs.fullscreen;
